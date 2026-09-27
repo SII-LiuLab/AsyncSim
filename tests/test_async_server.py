@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import asyncio
+from threading import current_thread
+import time
+import unittest
+
+from async_client import AsyncSimClient, AsyncSimRemoteError
+from async_runtime.clock import DeterministicClock
+from async_runtime.episode import AsyncEpisodeRuntime
+from async_runtime.packet import ActionPacket
+from async_server.protocol import Request
+from async_server.runtime import SimulatorLoop
+from async_server.server import AsyncSimServer
+from async_server.transport import WebSocketTransport
+
+
+def make_runtime() -> AsyncEpisodeRuntime:
+    runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
+    runtime.register_stream("proprio", 100.0, lambda stream, ts: {"stream": stream, "ts": ts}, capacity=16)
+    runtime.register_stream("camera.front.rgb", 20.0, lambda _stream, ts: {"frame_ts": ts}, capacity=4)
+    return runtime
+
+
+def wait_until(predicate, timeout_s: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.001)
+    raise AssertionError("condition was not met before timeout")
+
+
+class SimulatorLoopTests(unittest.TestCase):
+    def test_runtime_factory_runs_inside_simulator_thread(self) -> None:
+        factory_threads = []
+
+        def factory() -> AsyncEpisodeRuntime:
+            factory_threads.append(current_thread().name)
+            return make_runtime()
+
+        simulator = SimulatorLoop(factory, tick_interval_s=0.001)
+        simulator.start()
+        try:
+            self.assertEqual(factory_threads, ["asyncsim-simulator"])
+            self.assertTrue(simulator.call("health")["ready"])
+        finally:
+            simulator.close()
+
+    def test_loop_runs_multiple_episodes_and_clears_buffers(self) -> None:
+        simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
+        simulator.start()
+        try:
+            first = simulator.call("reset", seed=1)
+            wait_until(lambda: simulator.call("health")["episode"]["sim_ts"] >= 0.03)
+            packets = simulator.call("poll", expected_episode=first["episode_id"], stream="proprio")
+            self.assertGreaterEqual(len(packets), 3)
+
+            second = simulator.call("reset", seed=2)
+            self.assertNotEqual(first["episode_id"], second["episode_id"])
+            second_packets = simulator.call("poll", expected_episode=second["episode_id"], stream="proprio")
+            self.assertTrue(second_packets)
+            self.assertEqual({packet["episode_id"] for packet in second_packets}, {second["episode_id"]})
+            self.assertEqual(second_packets[0]["seq"], 0)
+            metrics = simulator.call("get_metrics", expected_episode=second["episode_id"])
+            self.assertEqual(metrics["runtime"]["actions"]["submitted"], 0)
+        finally:
+            simulator.close()
+
+
+class ServerDispatchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
+        self.simulator.start()
+        self.server = AsyncSimServer(self.simulator)
+        self.session = self.server.open_session()
+
+    def tearDown(self) -> None:
+        self.server.disconnect(self.session.session_id)
+        self.simulator.close()
+
+    def request(self, request_id: str, operation: str, payload=None):
+        return self.server.handle(self.session.session_id, Request(request_id, operation, payload or {}))
+
+    def test_request_id_is_idempotent_and_reuse_is_rejected(self) -> None:
+        first = self.request("reset-1", "reset", {"seed": 7})
+        duplicate = self.request("reset-1", "reset", {"seed": 7})
+        self.assertEqual(first, duplicate)
+
+        conflicting = self.request("reset-1", "reset", {"seed": 8})
+        self.assertFalse(conflicting.ok)
+        self.assertEqual(conflicting.error["code"], "duplicate_request")
+
+    def test_unknown_stream_and_invalid_action_return_errors(self) -> None:
+        self.assertTrue(self.request("reset", "reset").ok)
+        unknown = self.request("subscribe", "subscribe", {"streams": ["missing"]})
+        self.assertFalse(unknown.ok)
+        self.assertEqual(unknown.error["code"], "unknown_stream")
+
+        invalid = self.request("action", "submit_action", {"packet": {"seq": 1}})
+        self.assertFalse(invalid.ok)
+        self.assertEqual(invalid.error["code"], "invalid_request")
+
+
+class TransportClientTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.runtime = make_runtime()
+        self.simulator = SimulatorLoop(self.runtime, tick_interval_s=0.001)
+        self.simulator.start()
+        self.transport = WebSocketTransport(AsyncSimServer(self.simulator), port=0)
+        await self.transport.start()
+
+    async def asyncTearDown(self) -> None:
+        await self.transport.close()
+        self.simulator.close()
+
+    async def wait_latest(self, client: AsyncSimClient, stream: str) -> dict:
+        for _ in range(100):
+            packet = await client.get_latest(stream)
+            if packet is not None:
+                return packet
+            await asyncio.sleep(0.002)
+        self.fail(f"stream {stream!r} did not produce a packet")
+
+    async def test_websocket_msgpack_round_trip_and_reconnect(self) -> None:
+        first = AsyncSimClient(self.transport.uri)
+        await first.connect()
+        health = await first.health()
+        self.assertTrue(health["ready"])
+        self.assertEqual(set(health["registered_streams"]), {"proprio", "camera.front.rgb"})
+
+        episode = await first.reset(seed=11)
+        await first.subscribe(["proprio"])
+        packet = await self.wait_latest(first, "proprio")
+        self.assertEqual(packet["episode_id"], episode["episode_id"])
+
+        now = (await first.health())["episode"]["sim_ts"]
+        action = ActionPacket(
+            episode_id=episode["episode_id"],
+            seq=1,
+            issued_ts=now,
+            apply_after=now,
+            action={"target": [0.0]},
+        )
+        ack = await first.submit_action(action)
+        self.assertTrue(ack["accepted"])
+        duplicate = await first.submit_action(action)
+        self.assertTrue(duplicate["accepted"])
+        self.assertEqual(duplicate["reason"], "duplicate")
+
+        await first.disconnect()
+        await asyncio.sleep(0.01)
+
+        second = AsyncSimClient(self.transport.uri)
+        await second.connect()
+        for _ in range(100):
+            reconnected_health = await second.health()
+            if reconnected_health["episode"]["state"] == "safe_hold":
+                break
+            await asyncio.sleep(0.002)
+        else:
+            self.fail("disconnect did not move runtime into safe_hold")
+
+        second_episode = await second.reset(seed=12)
+        self.assertNotEqual(episode["episode_id"], second_episode["episode_id"])
+        await second.subscribe(["proprio"])
+        second_packet = await self.wait_latest(second, "proprio")
+        self.assertEqual(second_packet["episode_id"], second_episode["episode_id"])
+        metrics = await second.get_metrics()
+        self.assertEqual(metrics["episode_id"], second_episode["episode_id"])
+        await second.close()
+
+    async def test_unsubscribed_stream_is_a_structured_remote_error(self) -> None:
+        async with AsyncSimClient(self.transport.uri) as client:
+            await client.reset()
+            with self.assertRaises(AsyncSimRemoteError) as caught:
+                await client.get_latest("proprio")
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+
+if __name__ == "__main__":
+    unittest.main()

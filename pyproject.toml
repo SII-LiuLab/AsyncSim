@@ -4,6 +4,10 @@ version = "0.1.0"
 description = "Asynchronous stream evaluation runtime built around RoboDojo"
 requires-python = ">=3.11"
 readme = "AGENT.md"
+dependencies = [
+    "msgpack>=1,<2",
+    "websockets>=14,<18",
+]
 
 [dependency-groups]
 dev = [

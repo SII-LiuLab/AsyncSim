@@ -1,0 +1,219 @@
+"""唯一拥有并推进 AsyncEpisodeRuntime 的 simulator loop。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from queue import Empty, Queue
+from threading import Event, Thread, current_thread
+import time
+from typing import Any
+
+from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
+from async_runtime.packet import ActionPacket
+from async_server.health import HealthStatus
+
+
+class SimulatorLoopError(RuntimeError):
+    """simulator loop 无法执行命令时抛出。"""
+
+
+class EpisodeMismatchError(SimulatorLoopError):
+    """session 绑定 episode 与当前 runtime 不一致时抛出。"""
+
+
+@dataclass(slots=True)
+class _Command:
+    operation: str
+    payload: dict[str, Any]
+    result: Queue[tuple[bool, Any]] = field(default_factory=lambda: Queue(maxsize=1))
+
+
+class SimulatorLoop:
+    """在专用线程中串行执行所有 runtime 和 Isaac 相关调用。"""
+
+    ACTIVE_STATES = frozenset({EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD})
+
+    def __init__(
+        self,
+        runtime: AsyncEpisodeRuntime | Callable[[], AsyncEpisodeRuntime],
+        *,
+        tick_interval_s: float = 0.001,
+        command_timeout_s: float = 10.0,
+    ):
+        if not isinstance(runtime, AsyncEpisodeRuntime) and not callable(runtime):
+            raise TypeError("runtime must be an AsyncEpisodeRuntime or a runtime factory")
+        if tick_interval_s < 0.0:
+            raise ValueError("tick_interval_s must be non-negative")
+        if command_timeout_s <= 0.0:
+            raise ValueError("command_timeout_s must be greater than zero")
+        self._runtime = runtime if isinstance(runtime, AsyncEpisodeRuntime) else None
+        self._runtime_factory = None if isinstance(runtime, AsyncEpisodeRuntime) else runtime
+        self.tick_interval_s = float(tick_interval_s)
+        self.command_timeout_s = float(command_timeout_s)
+        self._commands: Queue[_Command] = Queue()
+        self._stop = Event()
+        self._started = Event()
+        self._thread: Thread | None = None
+        self._startup_error: Exception | None = None
+        self._last_error: str | None = None
+        self._auto_tick = True
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def runtime(self) -> AsyncEpisodeRuntime:
+        if self._runtime is None:
+            raise SimulatorLoopError("runtime is not initialized")
+        return self._runtime
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self._stop.clear()
+        self._started.clear()
+        self._startup_error = None
+        self._thread = Thread(target=self._run, name="asyncsim-simulator", daemon=True)
+        self._thread.start()
+        if not self._started.wait(self.command_timeout_s):
+            raise SimulatorLoopError("simulator loop did not start in time")
+        if self._startup_error is not None:
+            raise SimulatorLoopError(f"runtime factory failed: {self._startup_error}") from self._startup_error
+
+    def call(self, operation: str, *, timeout_s: float | None = None, **payload: Any) -> Any:
+        if not self.running:
+            raise SimulatorLoopError("simulator loop is not running")
+        command = _Command(operation=operation, payload=payload)
+        self._commands.put(command)
+        timeout = self.command_timeout_s if timeout_s is None else timeout_s
+        try:
+            succeeded, value = command.result.get(timeout=timeout)
+        except Empty as exc:
+            raise TimeoutError(f"simulator command {operation!r} timed out") from exc
+        if succeeded:
+            return value
+        raise value
+
+    def close(self, timeout_s: float | None = None) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is None or thread is current_thread():
+            return
+        thread.join(self.command_timeout_s if timeout_s is None else timeout_s)
+        if thread.is_alive():
+            raise SimulatorLoopError("simulator loop did not stop in time")
+
+    def _run(self) -> None:
+        try:
+            if self._runtime is None:
+                if self._runtime_factory is None:
+                    raise SimulatorLoopError("runtime factory is unavailable")
+                runtime = self._runtime_factory()
+                if not isinstance(runtime, AsyncEpisodeRuntime):
+                    raise TypeError("runtime factory must return AsyncEpisodeRuntime")
+                self._runtime = runtime
+        except Exception as exc:
+            self._startup_error = exc
+            self._started.set()
+            return
+        self._started.set()
+        while not self._stop.is_set():
+            processed = self._drain_commands()
+            if self._stop.is_set():
+                break
+            if self._should_tick():
+                self._tick_once()
+                if self.tick_interval_s:
+                    time.sleep(self.tick_interval_s)
+            elif not processed:
+                try:
+                    command = self._commands.get(timeout=max(self.tick_interval_s, 0.001))
+                except Empty:
+                    continue
+                self._execute(command)
+
+    def _drain_commands(self, limit: int = 64) -> bool:
+        processed = False
+        for _ in range(limit):
+            try:
+                command = self._commands.get_nowait()
+            except Empty:
+                break
+            self._execute(command)
+            processed = True
+        return processed
+
+    def _execute(self, command: _Command) -> None:
+        try:
+            result = self._dispatch(command.operation, command.payload)
+        except Exception as exc:
+            command.result.put((False, exc))
+        else:
+            command.result.put((True, result))
+
+    def _dispatch(self, operation: str, payload: dict[str, Any]) -> Any:
+        if operation == "health":
+            episode = self.runtime.info().to_dict() if self.runtime.episode_id is not None else None
+            return HealthStatus(
+                ready=self._last_error is None,
+                loop_running=True,
+                registered_streams=tuple(sorted(self.runtime.stream_scheduler.registrations())),
+                episode=episode,
+                last_error=self._last_error,
+            ).to_dict()
+        if operation == "reset":
+            result = self.runtime.reset(seed=payload.get("seed"), episode_id=payload.get("episode_id"))
+            self._last_error = None
+            self._auto_tick = True
+            return result.to_dict()
+
+        expected_episode = payload.pop("expected_episode", None)
+        self._ensure_episode(expected_episode)
+        if operation == "streams":
+            return tuple(sorted(self.runtime.stream_scheduler.registrations()))
+        if operation == "poll":
+            return [
+                packet.to_dict()
+                for packet in self.runtime.poll(
+                    payload["stream"],
+                    after_seq=payload.get("after_seq"),
+                    sim_ts=payload.get("sim_ts"),
+                )
+            ]
+        if operation == "get_latest":
+            packet = self.runtime.get_latest(payload["stream"], sim_ts=payload.get("sim_ts"))
+            return None if packet is None else packet.to_dict()
+        if operation == "submit_action":
+            packet = payload["packet"]
+            if not isinstance(packet, ActionPacket):
+                raise TypeError("packet must be an ActionPacket")
+            return self.runtime.submit_action(packet, request_id=payload.get("request_id")).to_dict()
+        if operation == "get_metrics":
+            return self.runtime.metrics()
+        if operation == "safe_hold":
+            return self.runtime.safe_hold().to_dict()
+        raise SimulatorLoopError(f"unsupported simulator operation {operation!r}")
+
+    def _ensure_episode(self, expected_episode: str | None) -> None:
+        if self.runtime.episode_id is None:
+            raise SimulatorLoopError("reset must create an episode first")
+        if expected_episode is not None and expected_episode != self.runtime.episode_id:
+            raise EpisodeMismatchError(
+                f"session episode {expected_episode!r} does not match current episode {self.runtime.episode_id!r}"
+            )
+
+    def _should_tick(self) -> bool:
+        return self._auto_tick and self.runtime.episode_id is not None and self.runtime.state in self.ACTIVE_STATES
+
+    def _tick_once(self) -> None:
+        try:
+            self.runtime.tick()
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            self._auto_tick = False
+            try:
+                self.runtime.safe_hold()
+            except (RuntimeError, ValueError):
+                pass
