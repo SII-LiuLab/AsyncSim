@@ -30,6 +30,9 @@ class EpisodeState(StrEnum):
 
 SensorProducer = Callable[[str, float], Any]
 ActionHandler = Callable[[ActionPacket], None]
+ActionReleaseHandler = Callable[[], None]
+PhysicsHandler = Callable[[float, float], None]
+ResetHandler = Callable[[], None]
 
 
 class AsyncEpisodeRuntime:
@@ -63,6 +66,9 @@ class AsyncEpisodeRuntime:
         self._producers: dict[str, SensorProducer] = {}
         self._action_handler: ActionHandler | None = None
         self._hold_handler: ActionHandler | None = None
+        self._release_handler: ActionReleaseHandler | None = None
+        self._physics_handler: PhysicsHandler | None = None
+        self._reset_handlers: list[ResetHandler] = []
         self._seq_by_stream: dict[str, int] = {}
         self._last_applied_seq: int | None = None
 
@@ -92,9 +98,24 @@ class AsyncEpisodeRuntime:
         self,
         apply: ActionHandler | None = None,
         hold: ActionHandler | None = None,
+        release: ActionReleaseHandler | None = None,
     ) -> None:
         self._action_handler = apply
         self._hold_handler = hold
+        self._release_handler = release
+
+    def set_physics_handler(self, handler: PhysicsHandler | None = None) -> None:
+        """注册每个运行时 tick 唯一调用的仿真推进函数。"""
+        if handler is not None and not callable(handler):
+            raise TypeError("physics handler must be callable or None")
+        self._physics_handler = handler
+
+    def add_reset_handler(self, handler: ResetHandler) -> None:
+        """注册随 episode reset 一起执行的适配器清理函数。"""
+        if not callable(handler):
+            raise TypeError("reset handler must be callable")
+        if handler not in self._reset_handlers:
+            self._reset_handlers.append(handler)
 
     def reset(self, seed: int | None = None, episode_id: str | None = None) -> EpisodeInfo:
         self.state = EpisodeState.RESETTING
@@ -111,6 +132,8 @@ class AsyncEpisodeRuntime:
         self.action_scheduler.reset(episode_id=self.episode_id)
         self.metrics_recorder.reset()
         self._last_applied_seq = None
+        for handler in self._reset_handlers:
+            handler()
         self.state = EpisodeState.READY
         return self.info()
 
@@ -135,6 +158,9 @@ class AsyncEpisodeRuntime:
 
         if self.state == EpisodeState.RUNNING:
             self._apply_due_action(sim_ts)
+
+        if self._physics_handler is not None:
+            self._physics_handler(sim_ts, dt)
 
         packets = []
         for event in self.stream_scheduler.tick(sim_ts):
@@ -254,6 +280,10 @@ class AsyncEpisodeRuntime:
         if expired:
             self.metrics_recorder.record_action_expired(expired)
         if packet is None:
+            if self._last_applied_seq is not None:
+                if self._release_handler is not None:
+                    self._release_handler()
+                self._last_applied_seq = None
             return
         if packet.seq != self._last_applied_seq:
             if self._action_handler is not None:

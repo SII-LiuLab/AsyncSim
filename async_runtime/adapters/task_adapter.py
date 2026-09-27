@@ -1,0 +1,137 @@
+"""RoboDojo task reset、reward、done 和结果适配器。"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class TaskStatus:
+    rewards: tuple[float, ...]
+    scores: tuple[float, ...]
+    done: tuple[bool, ...]
+    success: tuple[bool, ...]
+    action_count: tuple[int, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class TaskAdapter:
+    """始终通过 RoboDojo 真实状态计算 episode 结果。"""
+
+    def __init__(self, env: Any, *, step_limit: int | None = None):
+        self.env = env
+        self.reward_manager = getattr(env, "reward_manager", None)
+        if self.reward_manager is None:
+            raise TypeError("env must provide reward_manager")
+        self.num_envs = self._positive_int(getattr(env, "num_envs", None), "env.num_envs")
+        if step_limit is None:
+            step_limit = getattr(env, "step_lim", None)
+        self.step_limit = self._positive_int(step_limit, "step_limit")
+        self._action_count = [0] * self.num_envs
+        self._done = [False] * self.num_envs
+        self._success = [False] * self.num_envs
+        self._last_rewards = [0.0] * self.num_envs
+        self._last_scores = [0.0] * self.num_envs
+
+    def reset(self, seed: Any = None, options: dict[str, Any] | None = None) -> TaskStatus:
+        """重置任务并重新注册当前任务的 reward/score 条件。"""
+        kwargs: dict[str, Any] = {}
+        if seed is not None:
+            kwargs["seed"] = seed
+        if options is not None:
+            kwargs["options"] = options
+        self.env.reset(**kwargs)
+        self._action_count = [0] * self.num_envs
+        self._done = [False] * self.num_envs
+        self._success = [False] * self.num_envs
+        self._last_rewards = [0.0] * self.num_envs
+        self._last_scores = [0.0] * self.num_envs
+
+        init_state = getattr(self.reward_manager, "init_state", None)
+        if callable(init_state):
+            init_state()
+        run_reward = getattr(self.env, "run_reward", None)
+        if callable(run_reward):
+            run_reward()
+        configure_score = getattr(self.env, "get_score", None)
+        if callable(configure_score):
+            configure_score()
+        return self.status()
+
+    def action_applied(self, env_idx_list: list[int] | tuple[int, ...] | None = None) -> TaskStatus:
+        """在新策略动作生效后推进一次任务判定。"""
+        if env_idx_list is None:
+            env_idx_list = tuple(index for index in range(self.num_envs) if not self._done[index])
+        indices = self._env_indices(env_idx_list)
+        active = [index for index in indices if not self._done[index]]
+        if active:
+            self.reward_manager.step(env_idx_list=active)
+            for index in active:
+                self._action_count[index] += 1
+        final_check = any(self._action_count[index] >= self.step_limit for index in active)
+        return self.evaluate(final_check=final_check)
+
+    def evaluate(self, *, final_check: bool = False) -> TaskStatus:
+        rewards = list(self.reward_manager.get_reward(final_check=final_check))
+        if len(rewards) != self.num_envs:
+            raise ValueError("reward manager returned an unexpected number of rewards")
+        get_score = getattr(self.reward_manager, "get_score", None)
+        if callable(get_score):
+            try:
+                scores = list(get_score(reward_lst=rewards))
+            except TypeError:
+                scores = list(get_score())
+        else:
+            scores = [0.0] * self.num_envs
+        if len(scores) != self.num_envs:
+            raise ValueError("reward manager returned an unexpected number of scores")
+
+        self._last_rewards = [float(value) for value in rewards]
+        self._last_scores = [float(value) for value in scores]
+        for index, reward in enumerate(self._last_rewards):
+            if self._done[index]:
+                continue
+            if reward > 1.0 - 1e-3:
+                self._done[index] = True
+                self._success[index] = True
+            elif self._action_count[index] >= self.step_limit:
+                self._done[index] = True
+                self._success[index] = False
+        return self.status()
+
+    def status(self) -> TaskStatus:
+        return TaskStatus(
+            rewards=tuple(self._last_rewards),
+            scores=tuple(self._last_scores),
+            done=tuple(self._done),
+            success=tuple(self._success),
+            action_count=tuple(self._action_count),
+        )
+
+    def result(self) -> dict[str, Any]:
+        completed = sum(self._done)
+        success_count = sum(self._success)
+        return {
+            "status": self.status().to_dict(),
+            "completed_envs": completed,
+            "success_rate": success_count / completed if completed else 0.0,
+            "mean_score": sum(self._last_scores) / self.num_envs,
+        }
+
+    def _env_indices(self, values: list[int] | tuple[int, ...]) -> tuple[int, ...]:
+        indices = tuple(values)
+        if len(set(indices)) != len(indices):
+            raise ValueError("env_idx_list must not contain duplicates")
+        for index in indices:
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < self.num_envs:
+                raise ValueError(f"invalid environment index {index!r}")
+        return indices
+
+    @staticmethod
+    def _positive_int(value: Any, name: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+        return value
