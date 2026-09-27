@@ -1,0 +1,285 @@
+"""供后续仿真器适配器使用的纯 CPU 异步 episode 运行时。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from enum import StrEnum
+import itertools
+import math
+from typing import Any
+
+from async_runtime.action_buffer import ActionBuffer, ActionBufferStats
+from async_runtime.clock import DeterministicClock, SimClock
+from async_runtime.latency import LatencyModel
+from async_runtime.metrics import MetricsRecorder
+from async_runtime.packet import ActionAck, ActionPacket, EpisodeInfo, StreamPacket
+from async_runtime.scheduler import ActionScheduler, StreamScheduler
+from async_runtime.stream_buffer import StreamBuffer
+
+
+class EpisodeState(StrEnum):
+    CREATED = "created"
+    RESETTING = "resetting"
+    READY = "ready"
+    RUNNING = "running"
+    SAFE_HOLD = "safe_hold"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    FINISHED = "finished"
+
+
+SensorProducer = Callable[[str, float], Any]
+ActionHandler = Callable[[ActionPacket], None]
+
+
+class AsyncEpisodeRuntime:
+    """在不导入仿真器代码的情况下驱动带时间戳的数据流和动作。
+
+    适配器为每条数据流注册生产器，并按需注册动作处理器。``tick`` 负责推进
+    时钟、应用动作、采集到期的传感器事件并记录指标。因此可以围绕该类接入
+    Isaac Sim，而无需改变数据包或调度语义。
+    """
+
+    def __init__(
+        self,
+        clock: SimClock | None = None,
+        physics_dt: float = 0.004,
+        action_policy: str = "latest_wins",
+    ):
+        if not math.isfinite(physics_dt) or physics_dt <= 0.0:
+            raise ValueError("physics_dt must be greater than zero")
+        self.clock = clock or DeterministicClock()
+        self.physics_dt = float(physics_dt)
+        self.stream_scheduler = StreamScheduler()
+        self.action_buffer = ActionBuffer(policy=action_policy)
+        self.action_scheduler = ActionScheduler(self.action_buffer)
+        self.metrics_recorder = MetricsRecorder()
+        self.state = EpisodeState.CREATED
+        self.episode_id: str | None = None
+        self.seed: int | None = None
+        self._episode_counter = itertools.count(1)
+        self._buffers: dict[str, StreamBuffer] = {}
+        self._latency_models: dict[str, LatencyModel] = {}
+        self._producers: dict[str, SensorProducer] = {}
+        self._action_handler: ActionHandler | None = None
+        self._hold_handler: ActionHandler | None = None
+        self._seq_by_stream: dict[str, int] = {}
+        self._last_applied_seq: int | None = None
+
+    def register_stream(
+        self,
+        stream: str,
+        rate_hz: float,
+        producer: SensorProducer,
+        *,
+        capacity: int = 1,
+        overflow: str = "drop_old",
+        latency: LatencyModel | None = None,
+    ) -> None:
+        if self.state not in (EpisodeState.CREATED, EpisodeState.READY, EpisodeState.FINISHED):
+            raise RuntimeError("streams can only be registered outside a running episode")
+        if stream in self._buffers:
+            raise ValueError(f"stream {stream!r} is already registered")
+        if not callable(producer):
+            raise TypeError("producer must be callable")
+        self._buffers[stream] = StreamBuffer(stream, capacity=capacity, overflow=overflow)
+        self._latency_models[stream] = latency or LatencyModel()
+        self._producers[stream] = producer
+        self._seq_by_stream[stream] = 0
+        self.stream_scheduler.register(stream, rate_hz)
+
+    def set_action_handlers(
+        self,
+        apply: ActionHandler | None = None,
+        hold: ActionHandler | None = None,
+    ) -> None:
+        self._action_handler = apply
+        self._hold_handler = hold
+
+    def reset(self, seed: int | None = None, episode_id: str | None = None) -> EpisodeInfo:
+        self.state = EpisodeState.RESETTING
+        self.seed = seed
+        self.episode_id = episode_id or f"episode-{next(self._episode_counter):06d}"
+        self.clock.reset(0.0)
+        self.stream_scheduler.reset(0.0)
+        for buffer in self._buffers.values():
+            buffer.reset()
+        for stream in self._seq_by_stream:
+            self._seq_by_stream[stream] = 0
+        for latency in self._latency_models.values():
+            latency.reset(seed)
+        self.action_scheduler.reset(episode_id=self.episode_id)
+        self.metrics_recorder.reset()
+        self._last_applied_seq = None
+        self.state = EpisodeState.READY
+        return self.info()
+
+    def start(self) -> EpisodeInfo:
+        self._require_episode()
+        if self.state != EpisodeState.READY:
+            raise RuntimeError(f"cannot start episode in state {self.state.value}")
+        self.state = EpisodeState.RUNNING
+        return self.info()
+
+    def tick(self, dt: float | None = None) -> list[StreamPacket]:
+        self._require_episode()
+        if self.state == EpisodeState.READY:
+            self.start()
+        if self.state not in (EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
+            return []
+        if dt is None:
+            dt = self.physics_dt
+        self.clock.advance(dt)
+        sim_ts = self.clock.now()
+        self.metrics_recorder.tick()
+
+        if self.state == EpisodeState.RUNNING:
+            self._apply_due_action(sim_ts)
+
+        packets = []
+        for event in self.stream_scheduler.tick(sim_ts):
+            packet = self._capture(event.stream, event.capture_ts)
+            if packet is not None:
+                packets.append(packet)
+        return packets
+
+    def submit_action(self, packet: ActionPacket, request_id: str | None = None) -> ActionAck:
+        request_id = request_id or f"action-{packet.seq}"
+        self._require_episode()
+        if packet.episode_id != self.episode_id:
+            return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_mismatch")
+        if self.state not in (EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
+            return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_not_accepting_actions")
+        try:
+            accepted = self.action_scheduler.submit(packet)
+        except (ValueError, RuntimeError) as exc:
+            return ActionAck(request_id, packet.episode_id, packet.seq, False, str(exc))
+        if accepted:
+            self.metrics_recorder.record_action_submitted()
+        return ActionAck(request_id, packet.episode_id, packet.seq, True, "duplicate" if not accepted else "")
+
+    def get_latest(self, stream: str, sim_ts: float | None = None) -> StreamPacket | None:
+        buffer = self._get_buffer(stream)
+        now = self._read_ts(sim_ts)
+        packet = buffer.latest_before(now)
+        self.metrics_recorder.record_stream_read(stream, packet, now)
+        return packet
+
+    def poll(self, stream: str, after_seq: int | None = None, sim_ts: float | None = None) -> list[StreamPacket]:
+        buffer = self._get_buffer(stream)
+        now = self._read_ts(sim_ts)
+        packets = buffer.available(now, after_seq=after_seq)
+        if packets:
+            for packet in packets:
+                self.metrics_recorder.record_stream_read(stream, packet, now)
+        else:
+            self.metrics_recorder.record_stream_read(stream, None, now)
+        return packets
+
+    def mark_done(self, success: bool) -> EpisodeInfo:
+        self._require_episode()
+        if self.state not in (EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
+            raise RuntimeError(f"cannot mark done in state {self.state.value}")
+        self.state = EpisodeState.SUCCEEDED if success else EpisodeState.FAILED
+        return self.info()
+
+    def safe_hold(self) -> EpisodeInfo:
+        self._require_episode()
+        if self.state == EpisodeState.RUNNING:
+            self.state = EpisodeState.SAFE_HOLD
+        return self.info()
+
+    def resume(self) -> EpisodeInfo:
+        self._require_episode()
+        if self.state != EpisodeState.SAFE_HOLD:
+            raise RuntimeError(f"cannot resume episode in state {self.state.value}")
+        self.state = EpisodeState.RUNNING
+        return self.info()
+
+    def finish(self) -> EpisodeInfo:
+        self._require_episode()
+        if self.state not in (EpisodeState.SUCCEEDED, EpisodeState.FAILED, EpisodeState.SAFE_HOLD):
+            raise RuntimeError(f"cannot finish episode in state {self.state.value}")
+        self.state = EpisodeState.FINISHED
+        return self.info()
+
+    def info(self) -> EpisodeInfo:
+        self._require_episode()
+        return EpisodeInfo(self.episode_id, self.seed, self.state.value, self.clock.now())
+
+    def metrics(self) -> dict[str, Any]:
+        buffer_metrics = {stream: buffer.stats().to_dict() for stream, buffer in sorted(self._buffers.items())}
+        action_stats: ActionBufferStats = self.action_buffer.stats()
+        return {
+            "episode_id": self.episode_id,
+            "state": self.state.value,
+            "sim_ts": self.clock.now(),
+            "streams": buffer_metrics,
+            "actions_buffer": action_stats.to_dict(),
+            "runtime": self.metrics_recorder.snapshot(),
+        }
+
+    def _capture(self, stream: str, capture_ts: float) -> StreamPacket | None:
+        seq = self._seq_by_stream[stream]
+        self._seq_by_stream[stream] += 1
+        latency = self._latency_models[stream]
+        available_ts = latency.sample_available_ts(capture_ts)
+        self.metrics_recorder.record_stream_produced(stream)
+        if available_ts is None:
+            self.metrics_recorder.record_stream_dropped(stream)
+            return None
+        payload = self._producers[stream](stream, capture_ts)
+        packet = StreamPacket(
+            episode_id=self.episode_id,
+            stream=stream,
+            seq=seq,
+            capture_ts=capture_ts,
+            available_ts=available_ts,
+            payload=payload,
+            wall_ts_ns=self.clock.wall_now_ns(),
+        )
+        buffer = self._buffers[stream]
+        before = buffer.stats()
+        buffer.push(packet)
+        after = buffer.stats()
+        overflow_drops = (after.dropped_old + after.dropped_new) - (before.dropped_old + before.dropped_new)
+        if overflow_drops:
+            self.metrics_recorder.record_stream_dropped(stream, overflow_drops)
+        return packet
+
+    def _apply_due_action(self, sim_ts: float) -> None:
+        before = self.action_buffer.stats().expired
+        packet = self.action_scheduler.tick(sim_ts)
+        expired = self.action_buffer.stats().expired - before
+        if expired:
+            self.metrics_recorder.record_action_expired(expired)
+        if packet is None:
+            return
+        if packet.seq != self._last_applied_seq:
+            if self._action_handler is not None:
+                self._action_handler(packet)
+            self.metrics_recorder.record_action_applied(packet, sim_ts)
+            self._last_applied_seq = packet.seq
+        elif self._hold_handler is not None:
+            self._hold_handler(packet)
+
+    def _get_buffer(self, stream: str) -> StreamBuffer:
+        try:
+            return self._buffers[stream]
+        except KeyError as exc:
+            raise KeyError(f"unknown stream {stream!r}") from exc
+
+    def _require_episode(self) -> None:
+        if self.episode_id is None:
+            raise RuntimeError("reset() must be called before using the episode runtime")
+
+    def _read_ts(self, sim_ts: float | None) -> float:
+        now = self.clock.now()
+        if sim_ts is None:
+            return now
+        sim_ts = float(sim_ts)
+        if not math.isfinite(sim_ts):
+            raise ValueError("sim_ts must be finite")
+        if sim_ts > now + 1e-12:
+            raise ValueError("sim_ts cannot be in the future")
+        return sim_ts

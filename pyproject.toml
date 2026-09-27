@@ -1,0 +1,31 @@
+[project]
+name = "asynsim"
+version = "0.1.0"
+description = "Asynchronous stream evaluation runtime built around RoboDojo"
+requires-python = ">=3.11"
+readme = "AGENT.md"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.11.7",
+]
+
+[tool.uv]
+package = false
+default-groups = []
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["RoboDojo", ".venv", "uv.lock"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["async_runtime", "async_server"]
+combine-as-imports = true
+force-sort-within-sections = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
