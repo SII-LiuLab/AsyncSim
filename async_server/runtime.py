@@ -30,7 +30,7 @@ class _Command:
 
 
 class SimulatorLoop:
-    """在专用线程中串行执行所有 runtime 和 Isaac 相关调用。"""
+    """在单一 owner 线程中串行执行所有 runtime 和 simulator 调用。"""
 
     ACTIVE_STATES = frozenset({EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD})
 
@@ -72,15 +72,30 @@ class SimulatorLoop:
     def start(self) -> None:
         if self.running:
             return
-        self._stop.clear()
-        self._started.clear()
-        self._startup_error = None
+        self._prepare_start()
         self._thread = Thread(target=self._run, name="asyncsim-simulator", daemon=True)
         self._thread.start()
         if not self._started.wait(self.command_timeout_s):
             raise SimulatorLoopError("simulator loop did not start in time")
-        if self._startup_error is not None:
-            raise SimulatorLoopError(f"runtime factory failed: {self._startup_error}") from self._startup_error
+        self._raise_startup_error()
+
+    def run_forever(self, *, on_started: Callable[[], None] | None = None) -> None:
+        """在调用线程中运行 loop，供要求主线程所有权的 simulator 使用。"""
+
+        if self.running:
+            raise SimulatorLoopError("simulator loop is already running")
+        self._prepare_start()
+        self._thread = current_thread()
+        try:
+            self._run(on_started=on_started)
+            self._raise_startup_error()
+        finally:
+            self._thread = None
+
+    def request_stop(self) -> None:
+        """请求 owner loop 在当前命令或 tick 完成后退出。"""
+
+        self._stop.set()
 
     def call(self, operation: str, *, timeout_s: float | None = None, **payload: Any) -> Any:
         if not self.running:
@@ -97,7 +112,7 @@ class SimulatorLoop:
         raise value
 
     def close(self, timeout_s: float | None = None) -> None:
-        self._stop.set()
+        self.request_stop()
         thread = self._thread
         if thread is None or thread is current_thread():
             return
@@ -105,7 +120,16 @@ class SimulatorLoop:
         if thread.is_alive():
             raise SimulatorLoopError("simulator loop did not stop in time")
 
-    def _run(self) -> None:
+    def _prepare_start(self) -> None:
+        self._stop.clear()
+        self._started.clear()
+        self._startup_error = None
+
+    def _raise_startup_error(self) -> None:
+        if self._startup_error is not None:
+            raise SimulatorLoopError(f"runtime factory failed: {self._startup_error}") from self._startup_error
+
+    def _run(self, *, on_started: Callable[[], None] | None = None) -> None:
         try:
             if self._runtime is None:
                 if self._runtime_factory is None:
@@ -119,20 +143,28 @@ class SimulatorLoop:
             self._started.set()
             return
         self._started.set()
-        while not self._stop.is_set():
-            processed = self._drain_commands()
-            if self._stop.is_set():
-                break
-            if self._should_tick():
-                self._tick_once()
-                if self.tick_interval_s:
-                    time.sleep(self.tick_interval_s)
-            elif not processed:
-                try:
-                    command = self._commands.get(timeout=max(self.tick_interval_s, 0.001))
-                except Empty:
-                    continue
-                self._execute(command)
+        try:
+            if on_started is not None:
+                on_started()
+            while not self._stop.is_set():
+                processed = self._drain_commands()
+                if self._stop.is_set():
+                    break
+                if self._should_tick():
+                    self._tick_once()
+                    if self.tick_interval_s:
+                        time.sleep(self.tick_interval_s)
+                elif not processed:
+                    try:
+                        command = self._commands.get(timeout=max(self.tick_interval_s, 0.001))
+                    except Empty:
+                        continue
+                    self._execute(command)
+        finally:
+            try:
+                self.runtime.close()
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"
 
     def _drain_commands(self, limit: int = 64) -> bool:
         processed = False
@@ -156,13 +188,15 @@ class SimulatorLoop:
     def _dispatch(self, operation: str, payload: dict[str, Any]) -> Any:
         if operation == "health":
             episode = self.runtime.info().to_dict() if self.runtime.episode_id is not None else None
-            return HealthStatus(
+            result = HealthStatus(
                 ready=self._last_error is None,
                 loop_running=True,
                 registered_streams=tuple(sorted(self.runtime.stream_scheduler.registrations())),
                 episode=episode,
                 last_error=self._last_error,
             ).to_dict()
+            result["action_status"] = self.runtime.action_status()
+            return result
         if operation == "reset":
             result = self.runtime.reset(seed=payload.get("seed"), episode_id=payload.get("episode_id"))
             self._last_error = None
@@ -192,6 +226,8 @@ class SimulatorLoop:
             return self.runtime.submit_action(packet, request_id=payload.get("request_id")).to_dict()
         if operation == "get_metrics":
             return self.runtime.metrics()
+        if operation == "get_result":
+            return self.runtime.result()
         if operation == "safe_hold":
             return self.runtime.safe_hold().to_dict()
         raise SimulatorLoopError(f"unsupported simulator operation {operation!r}")

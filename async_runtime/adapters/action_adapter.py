@@ -5,16 +5,24 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 from async_runtime.packet import ActionPacket
 
 ControlTarget = Mapping[str, Any]
 ControlSequence = Sequence[ControlTarget]
-ConvertedActions = Mapping[int, ControlSequence]
+ControlChunks = Sequence[ControlTarget | ControlSequence]
+ConvertedActions = Mapping[int, ControlChunks]
 ActionConverter = Callable[[Mapping[str, Any], tuple[int, ...]], ConvertedActions]
 MetaControlFactory = Callable[[Mapping[str, Any]], Any]
 ActionCompleteHandler = Callable[[tuple[int, ...]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlStep:
+    target: dict[str, Any]
+    completes_action: bool
 
 
 class ActionAdapter:
@@ -49,7 +57,7 @@ class ActionAdapter:
         if on_action_complete is not None and not callable(on_action_complete):
             raise TypeError("on_action_complete must be callable or None")
         self.on_action_complete = on_action_complete
-        self._pending = {env_idx: deque() for env_idx in self.env_idx_list}
+        self._pending: dict[int, deque[_ControlStep]] = {env_idx: deque() for env_idx in self.env_idx_list}
         self._pending_packet: dict[int, int] = {}
         self._held: dict[int, dict[str, Any]] = {}
         self._last_packet_seq: int | None = None
@@ -63,19 +71,19 @@ class ActionAdapter:
         if unknown:
             raise ValueError(f"converted action contains unknown env indices: {sorted(unknown)}")
 
-        normalized: dict[int, list[dict[str, Any]]] = {}
+        normalized: dict[int, list[_ControlStep]] = {}
         for raw_env_idx, sequence in converted.items():
             env_idx = self._env_index(raw_env_idx)
             if env_idx not in self._pending:
                 raise ValueError(f"env index {env_idx} is not managed by this adapter")
-            normalized[env_idx] = self._control_sequence(sequence, env_idx)
+            normalized[env_idx] = self._control_steps(sequence, env_idx)
 
         for env_idx, sequence in normalized.items():
             self._pending[env_idx].clear()
             self._pending[env_idx].extend(deepcopy(sequence))
             self._pending_packet[env_idx] = packet.seq
             if packet.hold:
-                self._held[env_idx] = deepcopy(sequence[-1])
+                self._held[env_idx] = deepcopy(sequence[-1].target)
             else:
                 self._held.pop(env_idx, None)
         self._last_packet_seq = packet.seq
@@ -97,9 +105,11 @@ class ActionAdapter:
         completed: list[int] = []
         for env_idx in self.env_idx_list:
             if self._pending[env_idx]:
-                target = self._pending[env_idx].popleft()
-                if not self._pending[env_idx] and env_idx in self._pending_packet:
+                step = self._pending[env_idx].popleft()
+                target = step.target
+                if step.completes_action:
                     completed.append(env_idx)
+                if not self._pending[env_idx] and env_idx in self._pending_packet:
                     self._pending_packet.pop(env_idx)
             else:
                 target = self._held.get(env_idx)
@@ -136,6 +146,15 @@ class ActionAdapter:
             raise ValueError(f"env index {env_idx} is not managed by this adapter")
         return len(self._pending[env_idx])
 
+    def status(self) -> dict[str, Any]:
+        """返回未完成的低层控制步数，不把 hold 重放计入待执行动作。"""
+        by_env = {str(env_idx): len(queue) for env_idx, queue in self._pending.items()}
+        return {
+            "pending_steps": sum(by_env.values()),
+            "pending_steps_by_env": by_env,
+            "active_packet_by_env": {str(env_idx): seq for env_idx, seq in self._pending_packet.items()},
+        }
+
     def _default_converter(self, action: Mapping[str, Any], env_indices: tuple[int, ...]) -> ConvertedActions:
         env_actions = action.get("env_actions")
         if env_actions is None:
@@ -157,14 +176,26 @@ class ActionAdapter:
         return converted
 
     @staticmethod
-    def _control_sequence(sequence: ControlSequence, env_idx: int) -> list[dict[str, Any]]:
-        if isinstance(sequence, (str, bytes, bytearray)) or not isinstance(sequence, Sequence) or not sequence:
-            raise ValueError(f"control sequence for env {env_idx} must be non-empty")
-        result = []
-        for target in sequence:
-            if not isinstance(target, Mapping) or not target:
-                raise TypeError(f"each control target for env {env_idx} must be a non-empty mapping")
-            result.append(dict(target))
+    def _control_steps(sequence: ControlChunks, env_idx: int) -> list[_ControlStep]:
+        if isinstance(sequence, Mapping):
+            chunks: list[Any] = [sequence]
+        elif isinstance(sequence, Sequence) and not isinstance(sequence, (str, bytes, bytearray)) and sequence:
+            chunks = list(sequence)
+        else:
+            raise ValueError(f"control chunks for env {env_idx} must be non-empty")
+
+        result: list[_ControlStep] = []
+        for chunk in chunks:
+            if isinstance(chunk, Mapping):
+                targets = [chunk]
+            elif isinstance(chunk, Sequence) and not isinstance(chunk, (str, bytes, bytearray)) and chunk:
+                targets = list(chunk)
+            else:
+                raise TypeError(f"each action chunk for env {env_idx} must be a mapping or non-empty sequence")
+            for target_index, target in enumerate(targets):
+                if not isinstance(target, Mapping) or not target:
+                    raise TypeError(f"each control target for env {env_idx} must be a non-empty mapping")
+                result.append(_ControlStep(dict(target), target_index == len(targets) - 1))
         return result
 
     @staticmethod

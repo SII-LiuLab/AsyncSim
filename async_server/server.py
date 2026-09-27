@@ -142,6 +142,8 @@ class AsyncSimServer:
             )
         if request.op == "get_metrics":
             return self.simulator.call("get_metrics", expected_episode=session.require_episode())
+        if request.op == "get_result":
+            return self.simulator.call("get_result", expected_episode=session.require_episode())
         if request.op == "close":
             episode_id = session.episode_id
             result: dict[str, Any] = {"closed": True}

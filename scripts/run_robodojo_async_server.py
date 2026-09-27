@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""启动持有 RoboDojo/Isaac 环境的长期 AsyncSim 服务进程。"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import signal
+import sys
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ROBODOJO_ROOT = PROJECT_ROOT / "RoboDojo"
+os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
+for path in (PROJECT_ROOT, ROBODOJO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from isaaclab.app import AppLauncher  # noqa: E402
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run the RoboDojo-backed AsyncSim server")
+    parser.add_argument("--task-name", required=True)
+    parser.add_argument("--env-cfg", default="arx_x5")
+    parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/zero_delay.yml")
+    parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
+    parser.add_argument("--num-envs", type=int, default=1)
+    parser.add_argument("--device-id", type=int, default=0)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--tick-interval", type=float, default=0.0)
+    parser.add_argument("--startup-timeout", type=float, default=900.0)
+    AppLauncher.add_app_launcher_args(parser)
+    return parser
+
+
+def _serve(args: argparse.Namespace, simulation_app) -> None:
+    from async_benchmark import build_robodojo_runtime, load_profile
+    from async_server.robodojo import build_robodojo_config, create_async_robodojo_env, layout_seed_batch
+    from async_server.runtime import SimulatorLoop
+    from async_server.server import AsyncSimServer
+    from async_server.transport import WebSocketTransport, WebSocketTransportThread
+
+    profile = load_profile(args.profile)
+
+    def runtime_factory():
+        config = build_robodojo_config(
+            args.task_name,
+            env_cfg_type=args.env_cfg,
+            num_envs=args.num_envs,
+            device_id=args.device_id,
+            eval_seed=args.eval_seed,
+        )
+        env = create_async_robodojo_env(config, simulation_app)
+        bundle = build_robodojo_runtime(env, profile, seed_transform=layout_seed_batch)
+        return bundle.runtime
+
+    simulator = SimulatorLoop(
+        runtime_factory,
+        tick_interval_s=args.tick_interval,
+        command_timeout_s=args.startup_timeout,
+    )
+    transport = WebSocketTransportThread(
+        WebSocketTransport(AsyncSimServer(simulator), host=args.host, port=args.port),
+        startup_timeout_s=args.startup_timeout,
+    )
+
+    def announce_ready() -> None:
+        transport.start()
+        print(
+            f"[AsyncSim] ready uri={transport.uri} task={args.task_name} "
+            f"profile={profile.name} eval_seed={args.eval_seed}",
+            flush=True,
+        )
+
+    def request_stop(_signum, _frame):
+        simulator.request_stop()
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    try:
+        # Isaac/Kit requires environment construction, reset, stepping, and close
+        # on the process main thread. The WebSocket layer remains on its own
+        # asyncio thread and submits commands through SimulatorLoop.call().
+        simulator.run_forever(on_started=announce_ready)
+    finally:
+        try:
+            transport.close(timeout_s=args.startup_timeout)
+        finally:
+            simulator.close(timeout_s=args.startup_timeout)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
+
+    args = _parser().parse_args(argv)
+    if args.device_id < 0:
+        raise ValueError("--device-id must be non-negative")
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device_id)
+    add_zero_delay_kit_args(args)
+    app_launcher = AppLauncher(args)
+    simulation_app = app_launcher.app
+    try:
+        _serve(args, simulation_app)
+    finally:
+        simulation_app.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

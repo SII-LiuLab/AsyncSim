@@ -97,6 +97,9 @@ class AsyncMuxInterface:
             "buffers": metrics.get("streams", {}),
         }
 
+    async def get_result(self) -> dict[str, Any]:
+        return await self.backend.get_result()
+
     async def close(self) -> None:
         await self.backend.close()
 

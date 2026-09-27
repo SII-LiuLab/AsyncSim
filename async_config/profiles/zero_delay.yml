@@ -1,0 +1,3 @@
+extends: ../default.yml
+name: zero_delay
+condition: async_zero_delay

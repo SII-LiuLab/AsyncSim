@@ -5,11 +5,17 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
+from threading import Event, Thread, current_thread
 from typing import Any
 
 import msgpack
-from websockets.asyncio.server import Server, ServerConnection, serve
+import msgpack_numpy
 from websockets.exceptions import ConnectionClosed
+
+try:
+    from websockets.asyncio.server import Server, ServerConnection, serve
+except ImportError:  # RoboDojo 的 Isaac 环境当前固定使用 websockets 12.x。
+    from websockets.legacy.server import WebSocketServer as Server, WebSocketServerProtocol as ServerConnection, serve
 
 from async_server.server import AsyncSimServer
 
@@ -35,7 +41,12 @@ class MsgpackCodec:
         if not isinstance(message, bytes):
             raise TransportError("AsyncSim accepts binary msgpack WebSocket frames only")
         try:
-            value = msgpack.unpackb(message, raw=False, strict_map_key=False)
+            value = msgpack.unpackb(
+                message,
+                raw=False,
+                strict_map_key=False,
+                object_hook=msgpack_numpy.decode,
+            )
         except (msgpack.UnpackException, ValueError) as exc:
             raise TransportError(f"failed to decode msgpack payload: {exc}") from exc
         if not isinstance(value, Mapping):
@@ -48,6 +59,9 @@ class MsgpackCodec:
             return asdict(value)
         if isinstance(value, memoryview):
             return value.tobytes()
+        encoded = msgpack_numpy.encode(value)
+        if encoded is not value:
+            return encoded
         tolist = getattr(value, "tolist", None)
         if callable(tolist):
             return tolist()
@@ -112,3 +126,71 @@ class WebSocketTransport:
             pass
         finally:
             await asyncio.to_thread(self.application.disconnect, session.session_id)
+
+
+class WebSocketTransportThread:
+    """在独立 asyncio 线程中持有传输层，避免占用 Isaac Sim 主线程。"""
+
+    def __init__(self, transport: WebSocketTransport, *, startup_timeout_s: float = 10.0):
+        if startup_timeout_s <= 0.0:
+            raise ValueError("startup_timeout_s must be greater than zero")
+        self.transport = transport
+        self.startup_timeout_s = float(startup_timeout_s)
+        self._ready = Event()
+        self._thread: Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop: asyncio.Event | None = None
+        self._error: BaseException | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def uri(self) -> str:
+        return self.transport.uri
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self._ready.clear()
+        self._error = None
+        self._thread = Thread(target=self._run, name="asyncsim-network", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(self.startup_timeout_s):
+            raise TimeoutError("WebSocket transport did not start in time")
+        if self._error is not None:
+            raise RuntimeError(f"WebSocket transport failed to start: {self._error}") from self._error
+
+    def close(self, timeout_s: float | None = None) -> None:
+        thread = self._thread
+        loop = self._loop
+        stop = self._stop
+        if loop is not None and stop is not None:
+            loop.call_soon_threadsafe(stop.set)
+        if thread is None or thread is current_thread():
+            return
+        thread.join(self.startup_timeout_s if timeout_s is None else timeout_s)
+        if thread.is_alive():
+            raise TimeoutError("WebSocket transport did not stop in time")
+        if self._error is not None:
+            raise RuntimeError(f"WebSocket transport stopped with an error: {self._error}") from self._error
+
+    def _run(self) -> None:
+        try:
+            asyncio.run(self._serve())
+        except BaseException as exc:
+            self._error = exc
+            self._ready.set()
+
+    async def _serve(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        try:
+            await self.transport.start()
+            self._ready.set()
+            await self._stop.wait()
+        finally:
+            await self.transport.close()
+            self._stop = None
+            self._loop = None

@@ -2,6 +2,7 @@
 
 from async_runtime.adapters.action_adapter import ActionAdapter, ActionConverter
 from async_runtime.adapters.render_adapter import RenderAdapter
+from async_runtime.adapters.robodojo_action_converter import RoboDojoActionConverter
 from async_runtime.adapters.sensor_adapter import SensorAdapter, StreamExtractor
 from async_runtime.adapters.task_adapter import TaskAdapter, TaskStatus
 
@@ -9,6 +10,7 @@ __all__ = [
     "ActionAdapter",
     "ActionConverter",
     "RenderAdapter",
+    "RoboDojoActionConverter",
     "SensorAdapter",
     "StreamExtractor",
     "TaskAdapter",

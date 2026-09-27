@@ -101,6 +101,15 @@ class StreamBufferTests(unittest.TestCase):
         with self.assertRaises(DuplicateSequenceError):
             buffer.push(first)
 
+    def test_accepts_first_delivery_of_out_of_order_sequence(self) -> None:
+        buffer = StreamBuffer("camera.front.rgb", capacity=4)
+        later_capture = stream_packet(1, 0.1, 0.1)
+        delayed_earlier_capture = stream_packet(0, 0.0, 0.2)
+
+        self.assertTrue(buffer.push(later_capture))
+        self.assertTrue(buffer.push(delayed_earlier_capture))
+        self.assertEqual(buffer.latest_before(0.2).seq, 0)
+
     def test_overflow_error_and_available_poll(self) -> None:
         buffer = StreamBuffer("proprio", capacity=1, overflow="error")
         buffer.push(stream_packet(0, 0.0, stream="proprio"))
@@ -171,6 +180,18 @@ class ProtocolTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_runtime_exposes_task_result_without_leaking_provider_object(self) -> None:
+        runtime = AsyncEpisodeRuntime(clock=DeterministicClock())
+        result = {"success_rate": 0.5, "score": 75.0}
+        runtime.set_result_provider(lambda: result)
+        runtime.reset(episode_id="episode-result")
+
+        exposed = runtime.result()
+
+        self.assertEqual(exposed["episode_id"], "episode-result")
+        self.assertEqual(exposed["result"], result)
+        self.assertIsNot(exposed["result"], result)
+
     def test_runtime_reset_tick_and_action_application(self) -> None:
         runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.004)
         runtime.register_stream(
@@ -204,6 +225,42 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(runtime.get_latest("proprio"))
         self.assertEqual(runtime.action_buffer.pending(), ())
         self.assertEqual(runtime.metrics()["runtime"]["ticks"], 0)
+
+    def test_runtime_keeps_future_packets_outside_visible_capacity(self) -> None:
+        runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
+        runtime.register_stream(
+            "camera",
+            100.0,
+            lambda _stream, ts: ts,
+            capacity=1,
+            latency=LatencyModel(latency_s=0.05),
+        )
+        runtime.reset()
+
+        for _ in range(20):
+            runtime.tick()
+
+        packet = runtime.get_latest("camera")
+        self.assertIsNotNone(packet)
+        self.assertLessEqual(packet.available_ts, runtime.clock.now() + 1e-12)
+        self.assertLessEqual(packet.capture_ts, runtime.clock.now() - 0.05 + 1e-12)
+        self.assertGreater(runtime.metrics()["streams"]["camera"]["pending_delivery"], 0)
+
+    def test_runtime_reset_clears_pending_stream_deliveries(self) -> None:
+        runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.1)
+        runtime.register_stream(
+            "camera",
+            10.0,
+            lambda _stream, ts: ts,
+            latency=LatencyModel(latency_s=1.0),
+        )
+        runtime.reset()
+        runtime.tick()
+        self.assertGreater(runtime.metrics()["streams"]["camera"]["pending_delivery"], 0)
+
+        runtime.reset()
+
+        self.assertEqual(runtime.metrics()["streams"]["camera"]["pending_delivery"], 0)
 
     def test_runtime_expired_action_is_recorded(self) -> None:
         runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.1)

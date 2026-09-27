@@ -1,0 +1,41 @@
+schema_version: 1
+name: default
+condition: async_zero_delay
+clock:
+  mode: deterministic
+  speed_factor: 1.0
+  physics_dt_s: 0.004
+actions:
+  policy: latest_wins
+  hold: true
+  apply_delay_ms: 0.0
+  expires_after_ms: null
+streams:
+  proprio:
+    rate_hz: 250.0
+    latency_ms: 0.0
+    jitter_ms: 0.0
+    drop_prob: 0.0
+    buffer_size: 32
+    overflow: drop_old
+  camera.cam_head.rgb:
+    rate_hz: 30.0
+    latency_ms: 0.0
+    jitter_ms: 0.0
+    drop_prob: 0.0
+    buffer_size: 4
+    overflow: drop_old
+  camera.cam_left_wrist.rgb:
+    rate_hz: 30.0
+    latency_ms: 0.0
+    jitter_ms: 0.0
+    drop_prob: 0.0
+    buffer_size: 4
+    overflow: drop_old
+  camera.cam_right_wrist.rgb:
+    rate_hz: 30.0
+    latency_ms: 0.0
+    jitter_ms: 0.0
+    drop_prob: 0.0
+    buffer_size: 4
+    overflow: drop_old

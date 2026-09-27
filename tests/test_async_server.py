@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from threading import current_thread
+from threading import Thread, current_thread
 import time
 import unittest
+
+import numpy as np
 
 from async_client import AsyncSimClient, AsyncSimRemoteError
 from async_runtime.clock import DeterministicClock
@@ -12,13 +14,14 @@ from async_runtime.packet import ActionPacket
 from async_server.protocol import Request
 from async_server.runtime import SimulatorLoop
 from async_server.server import AsyncSimServer
-from async_server.transport import WebSocketTransport
+from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
 
 def make_runtime() -> AsyncEpisodeRuntime:
     runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
     runtime.register_stream("proprio", 100.0, lambda stream, ts: {"stream": stream, "ts": ts}, capacity=16)
     runtime.register_stream("camera.front.rgb", 20.0, lambda _stream, ts: {"frame_ts": ts}, capacity=4)
+    runtime.set_result_provider(lambda: {"success_rate": 0.0, "score": 25.0, "episode_count": 1})
     return runtime
 
 
@@ -29,6 +32,18 @@ def wait_until(predicate, timeout_s: float = 1.0) -> None:
             return
         time.sleep(0.001)
     raise AssertionError("condition was not met before timeout")
+
+
+class MsgpackCodecTests(unittest.TestCase):
+    def test_numpy_array_round_trip_preserves_shape_and_dtype(self) -> None:
+        from async_server.transport import MsgpackCodec
+
+        array = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+        decoded = MsgpackCodec.decode(MsgpackCodec.encode({"image": array}))
+
+        self.assertIsInstance(decoded["image"], np.ndarray)
+        self.assertEqual(decoded["image"].dtype, np.uint8)
+        np.testing.assert_array_equal(decoded["image"], array)
 
 
 class SimulatorLoopTests(unittest.TestCase):
@@ -46,6 +61,49 @@ class SimulatorLoopTests(unittest.TestCase):
             self.assertTrue(simulator.call("health")["ready"])
         finally:
             simulator.close()
+
+    def test_runtime_close_handlers_run_once_in_simulator_thread(self) -> None:
+        closed = []
+
+        def factory() -> AsyncEpisodeRuntime:
+            runtime = make_runtime()
+            runtime.add_close_handler(lambda: closed.append(current_thread().name))
+            return runtime
+
+        simulator = SimulatorLoop(factory, tick_interval_s=0.001)
+        simulator.start()
+        simulator.close()
+        simulator.close()
+
+        self.assertEqual(closed, ["asyncsim-simulator"])
+
+    def test_run_forever_owns_runtime_on_calling_thread(self) -> None:
+        factory_threads = []
+        closed = []
+
+        def factory() -> AsyncEpisodeRuntime:
+            factory_threads.append(current_thread().name)
+            runtime = make_runtime()
+            runtime.add_close_handler(lambda: closed.append(current_thread().name))
+            return runtime
+
+        simulator = SimulatorLoop(factory, tick_interval_s=0.001)
+        observed = []
+
+        def client() -> None:
+            wait_until(lambda: simulator.running)
+            observed.append(simulator.call("health")["ready"])
+            simulator.request_stop()
+
+        client_thread = Thread(target=client, name="test-network")
+        client_thread.start()
+        simulator.run_forever()
+        client_thread.join(1.0)
+
+        self.assertFalse(client_thread.is_alive())
+        self.assertEqual(factory_threads, ["MainThread"])
+        self.assertEqual(closed, ["MainThread"])
+        self.assertEqual(observed, [True])
 
     def test_loop_runs_multiple_episodes_and_clears_buffers(self) -> None:
         simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
@@ -102,6 +160,28 @@ class ServerDispatchTests(unittest.TestCase):
         self.assertEqual(invalid.error["code"], "invalid_request")
 
 
+class ThreadedTransportTests(unittest.TestCase):
+    def test_transport_can_run_on_a_dedicated_network_thread(self) -> None:
+        simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
+        simulator.start()
+        transport = WebSocketTransportThread(
+            WebSocketTransport(AsyncSimServer(simulator), port=0),
+            startup_timeout_s=2.0,
+        )
+        transport.start()
+
+        async def read_health() -> dict:
+            async with AsyncSimClient(transport.uri) as client:
+                return await client.health()
+
+        try:
+            health = asyncio.run(read_health())
+            self.assertTrue(health["ready"])
+        finally:
+            transport.close()
+            simulator.close()
+
+
 class TransportClientTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.runtime = make_runtime()
@@ -133,6 +213,8 @@ class TransportClientTests(unittest.IsolatedAsyncioTestCase):
         await first.subscribe(["proprio"])
         packet = await self.wait_latest(first, "proprio")
         self.assertEqual(packet["episode_id"], episode["episode_id"])
+        result = await first.get_result()
+        self.assertEqual(result["result"]["score"], 25.0)
 
         now = (await first.health())["episode"]["sim_ts"]
         action = ActionPacket(

@@ -54,7 +54,7 @@ class StreamBuffer:
         self.capacity = capacity
         self.overflow = overflow
         self._packets: dict[int, StreamPacket] = {}
-        self._last_seq: int | None = None
+        self._seen_sequences: set[int] = set()
         self._pushed = 0
         self._duplicate = 0
         self._dropped_old = 0
@@ -76,16 +76,14 @@ class StreamBuffer:
                 raise DuplicateSequenceError(f"sequence {packet.seq} already exists in stream {self.stream}")
             self._duplicate += 1
             return False
-        if self._last_seq is not None and packet.seq <= self._last_seq:
-            raise DuplicateSequenceError(
-                f"sequence {packet.seq} is stale or was already evicted from stream {self.stream}"
-            )
+        if packet.seq in self._seen_sequences:
+            raise DuplicateSequenceError(f"sequence {packet.seq} was already evicted from stream {self.stream}")
 
         if len(self._packets) >= self.capacity and self.overflow == "error":
             raise BufferOverflowError(f"stream buffer {self.stream!r} is full")
 
         self._pushed += 1
-        self._last_seq = packet.seq
+        self._seen_sequences.add(packet.seq)
         if len(self._packets) >= self.capacity:
             if self.overflow == "drop_new":
                 self._dropped_new += 1
@@ -162,7 +160,7 @@ class StreamBuffer:
 
     def reset(self) -> None:
         self._packets.clear()
-        self._last_seq = None
+        self._seen_sequences.clear()
         self._pushed = 0
         self._duplicate = 0
         self._dropped_old = 0

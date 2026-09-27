@@ -6,6 +6,9 @@ requires-python = ">=3.11"
 readme = "AGENT.md"
 dependencies = [
     "msgpack>=1,<2",
+    "msgpack-numpy>=0.4.8,<1",
+    "pydantic>=2.5,<3",
+    "pyyaml>=6,<7",
     "websockets>=14,<18",
 ]
 
@@ -27,7 +30,7 @@ extend-exclude = ["RoboDojo", ".venv", "uv.lock"]
 select = ["E", "W", "F", "I", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["async_client", "async_mux", "async_runtime", "async_server"]
+known-first-party = ["async_benchmark", "async_client", "async_mux", "async_runtime", "async_server"]
 combine-as-imports = true
 force-sort-within-sections = true
 

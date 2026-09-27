@@ -1,0 +1,14 @@
+extends: ../default.yml
+name: fixed_delay
+condition: async_fixed_delay
+streams:
+  proprio:
+    latency_ms: 3.0
+  camera.cam_head.rgb:
+    latency_ms: 80.0
+  camera.cam_left_wrist.rgb:
+    latency_ms: 100.0
+  camera.cam_right_wrist.rgb:
+    latency_ms: 100.0
+actions:
+  apply_delay_ms: 20.0

@@ -68,9 +68,19 @@ class TaskAdapter:
         indices = self._env_indices(env_idx_list)
         active = [index for index in indices if not self._done[index]]
         if active:
+            env_action_count = getattr(self.env, "take_action_cnt", None)
+            if isinstance(env_action_count, list) and len(env_action_count) == self.num_envs:
+                for index in active:
+                    env_action_count[index] += 1
             self.reward_manager.step(env_idx_list=active)
             for index in active:
                 self._action_count[index] += 1
+            if getattr(self.env, "interact", False):
+                for hook_name in ("query_support_arm_traj", "check_support_arm_stable"):
+                    hook = getattr(self.env, hook_name, None)
+                    if callable(hook):
+                        for index in active:
+                            hook(env_idx=index)
         final_check = any(self._action_count[index] >= self.step_limit for index in active)
         return self.evaluate(final_check=final_check)
 
@@ -91,15 +101,26 @@ class TaskAdapter:
 
         self._last_rewards = [float(value) for value in rewards]
         self._last_scores = [float(value) for value in scores]
+        env_success = getattr(self.env, "success", None)
+        env_end = getattr(self.env, "end_flag", None)
         for index, reward in enumerate(self._last_rewards):
             if self._done[index]:
                 continue
             if reward > 1.0 - 1e-3:
                 self._done[index] = True
                 self._success[index] = True
-            elif self._action_count[index] >= self.step_limit:
+            elif (
+                isinstance(env_success, list)
+                and len(env_success) == self.num_envs
+                and not bool(env_success[index])
+            ) or self._action_count[index] >= self.step_limit:
                 self._done[index] = True
                 self._success[index] = False
+            if self._done[index]:
+                if isinstance(env_success, list) and len(env_success) == self.num_envs:
+                    env_success[index] = self._success[index]
+                if isinstance(env_end, list) and len(env_end) == self.num_envs:
+                    env_end[index] = True
         return self.status()
 
     def status(self) -> TaskStatus:

@@ -118,6 +118,14 @@ class InMemoryBackend:
             "runtime": {"streams": {stream: {"reads": 1} for stream in self.packets}},
         }
 
+    async def get_result(self) -> dict[str, Any]:
+        return {
+            "episode_id": self.episode_id,
+            "state": "running",
+            "sim_ts": self.sim_ts,
+            "result": {"success_rate": 0.0, "score": 25.0, "episode_count": 1},
+        }
+
     async def close(self) -> None:
         self.closed = True
 

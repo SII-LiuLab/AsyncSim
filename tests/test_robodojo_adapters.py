@@ -3,7 +3,14 @@ from __future__ import annotations
 from copy import deepcopy
 import unittest
 
-from async_runtime.adapters import ActionAdapter, RenderAdapter, SensorAdapter, TaskAdapter
+from async_benchmark import (
+    ActionProfile,
+    AsyncProfile,
+    ClockProfile,
+    StreamProfile,
+    build_robodojo_runtime,
+)
+from async_runtime.adapters import ActionAdapter, RenderAdapter, RoboDojoActionConverter, SensorAdapter, TaskAdapter
 from async_runtime.clock import DeterministicClock
 from async_runtime.episode import AsyncEpisodeRuntime
 from async_runtime.packet import ActionPacket
@@ -196,7 +203,7 @@ class ActionAdapterTests(unittest.TestCase):
         self.assertEqual(len(env.robot_manager.applied), 1)
         self.assertEqual(env.physics_steps, 2)
 
-    def test_task_callback_runs_after_last_control_step(self) -> None:
+    def test_task_callback_preserves_each_policy_action_boundary(self) -> None:
         env = FakeControlEnv()
         completed = []
         adapter = ActionAdapter(
@@ -206,9 +213,33 @@ class ActionAdapterTests(unittest.TestCase):
         )
         adapter.apply(make_action(1, {"env_actions": {0: [{"target": 1}, {"target": 2}]}}))
         adapter.advance(0.1, 0.1)
-        self.assertEqual(completed, [])
-        adapter.advance(0.2, 0.1)
         self.assertEqual(completed, [(0,)])
+        adapter.advance(0.2, 0.1)
+        self.assertEqual(completed, [(0,), (0,)])
+
+    def test_robodojo_converter_expands_each_policy_action_into_one_control_chunk(self) -> None:
+        class ConvertibleEnv(FakeControlEnv):
+            def convert_policy_action(self, action, env_idx):
+                self.converted = getattr(self, "converted", [])
+                self.converted.append((env_idx, action["target"]))
+                return [{"target": action["target"] * 10 + 1}, {"target": action["target"] * 10 + 2}]
+
+        env = ConvertibleEnv()
+        completed = []
+        adapter = ActionAdapter(
+            env,
+            converter=RoboDojoActionConverter(env),
+            meta_control_factory=FakeMetaControl,
+            on_action_complete=lambda indices: completed.append(indices),
+        )
+        adapter.apply(make_action(1, {"env_actions": {0: [{"target": 3}, {"target": 4}]}}))
+
+        for step in range(4):
+            adapter.advance(step * 0.1, 0.1)
+
+        self.assertEqual(env.converted, [(0, 3), (0, 4)])
+        self.assertEqual([step[0]["target"] for step in env.robot_manager.applied], [31, 32, 41, 42])
+        self.assertEqual(completed, [(0,), (0,)])
 
 
 class FakeRewardManager:
@@ -238,10 +269,16 @@ class FakeTaskEnv:
         self.reward_manager = FakeRewardManager(success_after)
         self.reset_calls = []
         self.reward_setup_calls = 0
+        self.success = [True]
+        self.end_flag = [False]
+        self.take_action_cnt = [0]
 
     def reset(self, **kwargs):
         self.reset_calls.append(kwargs)
         self.reward_manager.steps = 0
+        self.success = [True]
+        self.end_flag = [False]
+        self.take_action_cnt = [0]
 
     def run_reward(self):
         self.reward_setup_calls += 1
@@ -261,6 +298,9 @@ class TaskAdapterTests(unittest.TestCase):
         self.assertEqual(env.reset_calls, [{"seed": 7}])
         self.assertEqual(env.reward_setup_calls, 1)
         self.assertEqual(env.reward_manager.init_calls, 1)
+        self.assertEqual(env.take_action_cnt, [2])
+        self.assertEqual(env.success, [True])
+        self.assertEqual(env.end_flag, [True])
 
     def test_step_limit_finishes_failed_episode(self) -> None:
         env = FakeTaskEnv(success_after=None)
@@ -272,6 +312,68 @@ class TaskAdapterTests(unittest.TestCase):
         self.assertEqual(status.done, (True,))
         self.assertEqual(status.success, (False,))
         self.assertEqual(adapter.result()["success_rate"], 0.0)
+
+    def test_environment_failure_flag_finishes_episode(self) -> None:
+        env = FakeTaskEnv(success_after=None)
+        adapter = TaskAdapter(env)
+        adapter.reset()
+        env.success[0] = False
+
+        status = adapter.action_applied()
+
+        self.assertEqual(status.done, (True,))
+        self.assertEqual(status.success, (False,))
+        self.assertEqual(env.end_flag, [True])
+
+
+class FakeAsyncRoboDojoEnv(FakeControlEnv):
+    def __init__(self) -> None:
+        super().__init__()
+        self.obs_manager = FakeObsManager()
+        self.reward_manager = FakeRewardManager(success_after=1)
+        self.step_lim = 3
+        self.reset_calls = []
+
+    def reset(self, **kwargs):
+        self.reset_calls.append(kwargs)
+        self.reward_manager.steps = 0
+
+    def run_reward(self):
+        pass
+
+
+class RoboDojoRuntimeBindingTests(unittest.TestCase):
+    def test_profile_runtime_drives_task_to_auditable_result(self) -> None:
+        profile = AsyncProfile(
+            schema_version=1,
+            name="test",
+            condition="async_zero_delay",
+            clock=ClockProfile("deterministic", 1.0, 0.1),
+            actions=ActionProfile("latest_wins", True, 0.0, None),
+            streams={"proprio": StreamProfile(10.0, 0.0, 0.0, 0.0, 4, "drop_old")},
+        )
+        env = FakeAsyncRoboDojoEnv()
+        bundle = build_robodojo_runtime(env, profile, meta_control_factory=FakeMetaControl)
+        runtime = bundle.runtime
+        runtime.reset(seed=7, episode_id="episode-bound")
+        runtime.submit_action(
+            ActionPacket(
+                episode_id="episode-bound",
+                seq=0,
+                issued_ts=0.0,
+                apply_after=0.0,
+                action={"target": 1},
+            )
+        )
+
+        runtime.tick()
+
+        self.assertEqual(runtime.state.value, "succeeded")
+        self.assertEqual(env.reset_calls, [{"seed": 7}])
+        result = runtime.result()["result"]
+        self.assertEqual(result["success_rate"], 1.0)
+        self.assertEqual(result["score"], 100.0)
+        self.assertEqual(result["action_count"], 1)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+import time
 from typing import Any, Protocol
 
 from async_mux.interface import AsyncMuxInterface
@@ -96,6 +97,7 @@ class LegacyInferenceResult:
     observations: LegacyObservationBatch
     actions: Any
     action_ack: Mapping[str, Any]
+    policy_inference_time_s: float
 
 
 class LegacyPolicyAdapter:
@@ -135,6 +137,7 @@ class LegacyPolicyAdapter:
     ) -> LegacyInferenceResult:
         snapshot = await self.mux.snapshot(sim_ts=sim_ts)
         observations = self.observation_adapter.convert(snapshot)
+        inference_started = time.perf_counter()
         if self.batch:
             observation_list = observations.as_list(self.env_indices)
             await asyncio.to_thread(self.model_client.call, func_name="update_obs_batch", obs=observation_list)
@@ -147,6 +150,7 @@ class LegacyPolicyAdapter:
             observation = observations.observation(self.env_indices[0])
             await asyncio.to_thread(self.model_client.call, func_name="update_obs", obs=observation)
             actions = await asyncio.to_thread(self.model_client.call, func_name="get_action")
+        policy_inference_time_s = time.perf_counter() - inference_started
         action_payload = self._action_payload(actions)
         ack = await self.mux.submit_action(
             action_payload,
@@ -155,7 +159,7 @@ class LegacyPolicyAdapter:
             expires_at=expires_at,
             hold=hold,
         )
-        return LegacyInferenceResult(snapshot, observations, actions, ack)
+        return LegacyInferenceResult(snapshot, observations, actions, ack, policy_inference_time_s)
 
     def _action_payload(self, actions: Any) -> dict[str, Any]:
         if self.batch:

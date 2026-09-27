@@ -130,6 +130,9 @@ class AsyncSimClient:
     async def get_metrics(self) -> dict[str, Any]:
         return await self.request("get_metrics")
 
+    async def get_result(self) -> dict[str, Any]:
+        return await self.request("get_result")
+
     async def disconnect(self) -> None:
         connection = self._connection
         self._connection = None

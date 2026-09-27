@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 import itertools
 import math
@@ -33,6 +33,9 @@ ActionHandler = Callable[[ActionPacket], None]
 ActionReleaseHandler = Callable[[], None]
 PhysicsHandler = Callable[[float, float], None]
 ResetHandler = Callable[[], None]
+ResultProvider = Callable[[], Mapping[str, Any]]
+CloseHandler = Callable[[], None]
+StatusProvider = Callable[[], Mapping[str, Any]]
 
 
 class AsyncEpisodeRuntime:
@@ -62,13 +65,18 @@ class AsyncEpisodeRuntime:
         self.seed: int | None = None
         self._episode_counter = itertools.count(1)
         self._buffers: dict[str, StreamBuffer] = {}
+        self._pending_stream_packets: dict[str, list[StreamPacket]] = {}
         self._latency_models: dict[str, LatencyModel] = {}
         self._producers: dict[str, SensorProducer] = {}
         self._action_handler: ActionHandler | None = None
         self._hold_handler: ActionHandler | None = None
         self._release_handler: ActionReleaseHandler | None = None
         self._physics_handler: PhysicsHandler | None = None
+        self._result_provider: ResultProvider | None = None
+        self._status_provider: StatusProvider | None = None
         self._reset_handlers: list[ResetHandler] = []
+        self._close_handlers: list[CloseHandler] = []
+        self._closed = False
         self._seq_by_stream: dict[str, int] = {}
         self._last_applied_seq: int | None = None
 
@@ -89,6 +97,7 @@ class AsyncEpisodeRuntime:
         if not callable(producer):
             raise TypeError("producer must be callable")
         self._buffers[stream] = StreamBuffer(stream, capacity=capacity, overflow=overflow)
+        self._pending_stream_packets[stream] = []
         self._latency_models[stream] = latency or LatencyModel()
         self._producers[stream] = producer
         self._seq_by_stream[stream] = 0
@@ -117,6 +126,40 @@ class AsyncEpisodeRuntime:
         if handler not in self._reset_handlers:
             self._reset_handlers.append(handler)
 
+    def add_close_handler(self, handler: CloseHandler) -> None:
+        """注册 simulator loop 退出时在其所有者线程执行的资源清理函数。"""
+        if not callable(handler):
+            raise TypeError("close handler must be callable")
+        if handler not in self._close_handlers:
+            self._close_handlers.append(handler)
+
+    def set_result_provider(self, provider: ResultProvider | None = None) -> None:
+        """注册只读任务结果；provider 仅在 simulator loop 中调用。"""
+        if provider is not None and not callable(provider):
+            raise TypeError("result provider must be callable or None")
+        self._result_provider = provider
+
+    def set_status_provider(self, provider: StatusProvider | None = None) -> None:
+        """注册适配器执行状态，用于兼容策略判断动作块是否消费完成。"""
+        if provider is not None and not callable(provider):
+            raise TypeError("status provider must be callable or None")
+        self._status_provider = provider
+
+    def close(self) -> None:
+        """按注册顺序释放仿真资源；重复调用不会再次释放。"""
+        if self._closed:
+            return
+        self._closed = True
+        first_error: Exception | None = None
+        for handler in self._close_handlers:
+            try:
+                handler()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
     def reset(self, seed: int | None = None, episode_id: str | None = None) -> EpisodeInfo:
         self.state = EpisodeState.RESETTING
         self.seed = seed
@@ -125,6 +168,8 @@ class AsyncEpisodeRuntime:
         self.stream_scheduler.reset(0.0)
         for buffer in self._buffers.values():
             buffer.reset()
+        for pending in self._pending_stream_packets.values():
+            pending.clear()
         for stream in self._seq_by_stream:
             self._seq_by_stream[stream] = 0
         for latency in self._latency_models.values():
@@ -167,6 +212,7 @@ class AsyncEpisodeRuntime:
             packet = self._capture(event.stream, event.capture_ts)
             if packet is not None:
                 packets.append(packet)
+        self._deliver_pending_streams(sim_ts)
         return packets
 
     def submit_action(self, packet: ActionPacket, request_id: str | None = None) -> ActionAck:
@@ -234,7 +280,11 @@ class AsyncEpisodeRuntime:
         return EpisodeInfo(self.episode_id, self.seed, self.state.value, self.clock.now())
 
     def metrics(self) -> dict[str, Any]:
-        buffer_metrics = {stream: buffer.stats().to_dict() for stream, buffer in sorted(self._buffers.items())}
+        buffer_metrics = {}
+        for stream, buffer in sorted(self._buffers.items()):
+            stats = buffer.stats().to_dict()
+            stats["pending_delivery"] = len(self._pending_stream_packets[stream])
+            buffer_metrics[stream] = stats
         action_stats: ActionBufferStats = self.action_buffer.stats()
         return {
             "episode_id": self.episode_id,
@@ -243,6 +293,30 @@ class AsyncEpisodeRuntime:
             "streams": buffer_metrics,
             "actions_buffer": action_stats.to_dict(),
             "runtime": self.metrics_recorder.snapshot(),
+        }
+
+    def action_status(self) -> dict[str, Any]:
+        adapter = {} if self._status_provider is None else self._status_provider()
+        if not isinstance(adapter, Mapping):
+            raise TypeError("status provider must return a mapping")
+        return {
+            "pending_packets": len(self.action_buffer.pending()),
+            "held_packet_seq": None if self.action_buffer.held() is None else self.action_buffer.held().seq,
+            "adapter": dict(adapter),
+        }
+
+    def result(self) -> dict[str, Any]:
+        self._require_episode()
+        if self._result_provider is None:
+            raise RuntimeError("episode runtime does not have a result provider")
+        result = self._result_provider()
+        if not isinstance(result, Mapping):
+            raise TypeError("result provider must return a mapping")
+        return {
+            "episode_id": self.episode_id,
+            "state": self.state.value,
+            "sim_ts": self.clock.now(),
+            "result": dict(result),
         }
 
     def _capture(self, stream: str, capture_ts: float) -> StreamPacket | None:
@@ -264,14 +338,28 @@ class AsyncEpisodeRuntime:
             payload=payload,
             wall_ts_ns=self.clock.wall_now_ns(),
         )
-        buffer = self._buffers[stream]
-        before = buffer.stats()
-        buffer.push(packet)
-        after = buffer.stats()
-        overflow_drops = (after.dropped_old + after.dropped_new) - (before.dropped_old + before.dropped_new)
-        if overflow_drops:
-            self.metrics_recorder.record_stream_dropped(stream, overflow_drops)
+        self._pending_stream_packets[stream].append(packet)
         return packet
+
+    def _deliver_pending_streams(self, sim_ts: float) -> None:
+        """Move packets whose modeled transport delay elapsed into visible buffers."""
+        for stream, pending in self._pending_stream_packets.items():
+            ready = [packet for packet in pending if packet.available_ts <= sim_ts + 1e-12]
+            if not ready:
+                continue
+            ready_ids = {id(packet) for packet in ready}
+            self._pending_stream_packets[stream] = [packet for packet in pending if id(packet) not in ready_ids]
+            ready.sort(key=lambda packet: (packet.available_ts, packet.seq))
+            buffer = self._buffers[stream]
+            for packet in ready:
+                before = buffer.stats()
+                buffer.push(packet)
+                after = buffer.stats()
+                overflow_drops = (after.dropped_old + after.dropped_new) - (
+                    before.dropped_old + before.dropped_new
+                )
+                if overflow_drops:
+                    self.metrics_recorder.record_stream_dropped(stream, overflow_drops, reason="overflow")
 
     def _apply_due_action(self, sim_ts: float) -> None:
         before = self.action_buffer.stats().expired

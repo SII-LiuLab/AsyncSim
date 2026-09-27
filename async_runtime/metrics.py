@@ -12,6 +12,8 @@ from async_runtime.packet import ActionPacket, StreamPacket
 class _StreamMetrics:
     produced: int = 0
     dropped: int = 0
+    injected_dropped: int = 0
+    overflow_dropped: int = 0
     reads: int = 0
     misses: int = 0
     fallbacks: int = 0
@@ -41,9 +43,16 @@ class MetricsRecorder:
         if packet is not None and packet.stream != stream:
             raise ValueError(f"packet stream {packet.stream!r} does not match {stream!r}")
 
-    def record_stream_dropped(self, stream: str, count: int = 1) -> None:
+    def record_stream_dropped(self, stream: str, count: int = 1, *, reason: str = "injected") -> None:
         stats = self._stream(stream)
-        stats.dropped += self._positive_int(count, "count")
+        count = self._positive_int(count, "count")
+        if reason == "injected":
+            stats.injected_dropped += count
+        elif reason == "overflow":
+            stats.overflow_dropped += count
+        else:
+            raise ValueError("drop reason must be injected or overflow")
+        stats.dropped += count
 
     def record_stream_read(
         self,
@@ -88,6 +97,8 @@ class MetricsRecorder:
                 name: {
                     "produced": stats.produced,
                     "dropped": stats.dropped,
+                    "injected_dropped": stats.injected_dropped,
+                    "overflow_dropped": stats.overflow_dropped,
                     "reads": stats.reads,
                     "misses": stats.misses,
                     "fallbacks": stats.fallbacks,
