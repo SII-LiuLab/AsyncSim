@@ -4,7 +4,7 @@
 
 **适用仓库：** AsyncSim 与 `manimux/` 子模块
 
-**状态：** 单一路径代码和离线联调已完成；真实 checkpoint 的任务评测尚未完成。
+**状态：** 单一路径代码、离线联调和官方 Pi_05 checkpoint 的两任务/两延迟条件 seed 0 真实仿真评测已完成；跨 seed 成功率和同步基线仍未验证。
 
 ## 1. 最终架构与实施决定
 
@@ -39,11 +39,13 @@ ManiMux 持有模型推理、策略动作解码、chunk 拼接/裁剪/blend/替�
 - 连接时核对 AsyncSim 报告的 `canonical_group_dims`；约定的组名/维度由实验 YAML 决定，RoboDojo X5 示例左右臂各为 6 个臂关节加 1 个归一化夹爪。
 - 用独立 `AsyncSimRuntime.run_policy()` 驱动 XPolicyLab worker、capability/expected backend 校验、推理调度和执行；输出 plan、命令 ack、选帧 audit、packet index 与结果。
 - ManiMux runtime 单元测试和 fake policy + fake AsyncSim 的 WebSocket/msgpack 通路已验证；真实 Isaac `insert_key` 完成短程 zero-delay/fixed-delay 保位探针。
+- 官方 checkpoint 已由 `manimux/XPolicyLab` 在 CUDA 上真实加载并 forward；HELLO 中的模型模块、checkpoint、norm_stats 与实验的 expected backend 一致。RoboDojo 的 XPolicyLab 源码未作修改。
+- Pi_05 实验用仿真时间推进 4 ms 动作 timeline，推理超时继续用 monotonic 墙钟；`single_inflight` 在旧计划执行期间补充推理，新计划提交后替换后续动作。启动时等待所需传感器首帧，处理任务恰在命令发送前终止的竞态。
+- RoboDojo joint 适配器仅将模型预测的夹爪标量裁剪到 `[0, 1]`，与官方同步评测一致；不会修改模型原始数组或臂关节。官方任务动作上限仍为 300/700，延迟条件下的 ManiMux 命令提交保护上限为 600/1400。
 
 ### 后续工作
 
-- 用已核对 action contract 的真实 checkpoint 完成 `insert_key`、`match_and_pick_from_conveyor` 的 zero-delay/fixed-delay rollout；逐 seed 保存推理输出和成功率。
-- 在 ManiMux 的模型环境核验 `XPolicyLab.__file__`、CUDA 运算、Pi_05 服务握手和真实 forward；不得启动或修改 RoboDojo 的 XPolicyLab 服务。
+- 扩展相同 checkpoint 和配置下的多 seed 评测，导入可比的官方同步基线；单 seed 的成功/失败不能代表成功率分布。
 - 对尚未验证的策略（RTC、ACT、AAC、PAINT、DVAC 等）逐项检查 canonical joint 输出、chunk 边界、deadline 与 stale response；不把策略逻辑搬入 AsyncSim。
 - 如需命令级回放，给 ManiMux audit 中的 command ack 补上发送时使用的 `issued_sim_ts`、`apply_after_sim_ts` 和 `expires_at_sim_ts`；不要由无时间戳的 ack 推断应用时间。
 - 核实政策服务器能力握手和 profile 身份，必要时增加两端 profile hash/contract 校验。除可复用的无硬件小工具外，不修改 `EdgeRuntime`。
@@ -77,7 +79,7 @@ ManiMux 持有模型推理、策略动作解码、chunk 拼接/裁剪/blend/替�
 1. **契约与独立 runtime：已完成。** 新增 canonical command、snapshot、时间桥和 ManiMux 独立 runtime；真实机器人 `EdgeRuntime` 路径不改。
 2. **canonical RoboDojo 与 benchmark：已完成离线验证。** 使用 fake policy + fake AsyncSim 的真实网络通路验证完整调用链，并在真实 Isaac `insert_key` 做短程保位探针；不等同于真实模型评测。
 3. **删除旧异步控制链：已完成。** AsyncSim 仅保留 ManiMux 所需的 canonical runtime、协议、benchmark 入口和结果路径。AsyncSim 63 项、ManiMux 12 项测试通过。代码阶段提交：`9227d0d`。
-4. **真实模型验收：未完成。** 为两个任务在 zero-delay/fixed-delay profile 下用相同 seed 和 checkpoint 做完整 rollout；检查任务结果、时延、掉帧、命令过期、安全保持和产物回放。同步结果导入用于对照；缺少匹配 checkpoint 时不声称达到任务成功率目标。
+4. **真实模型单 seed 验收：已完成，跨 seed 对照未完成。** 两任务均在 zero-delay/fixed-delay 下使用官方 `59999` checkpoint、seed 0 完整终止；四份审计均证实执行中的推理和动作替换，packet 回放一致且无命令过期。`insert_key` 两条件均失败（300 个任务动作）；输送带任务 zero-delay 失败（700 动作）、fixed-delay 成功（351 动作）。后者 `success_rate=1.0` 且 `reward=1.0`，但 `score=0.0`，这两个字段不能混同。同步基线和多 seed 成功率尚未测得，不能声称整体策略成功率达标。详情见 `docs/PI05_EVAL_REPORT.zh-CN.md`。
 
 测试命令：
 

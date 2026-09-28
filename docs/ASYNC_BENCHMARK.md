@@ -66,8 +66,8 @@ python scripts/run_async_benchmark.py \
 server 与 benchmark 使用同一 profile。每个 run 的 `_audit.json`、
 `_async_metrics.json`、`_manimux_config.json` 和 `_manifest.json` 可关联
 ManiMux request/plan、AsyncSim command ack 与 RoboDojo action count。
-未终止的 episode 不会写成成功结果。当前只完成 fake policy 和真实 Isaac
-短程保位验证，尚无匹配 checkpoint 的任务成功率对比。
+未终止的 episode 不会写成成功结果。通用模板仍只经过 fake policy 和真实 Isaac
+短程保位验证；下文官方 Pi_05 配方已有真实 checkpoint 的 seed 0 任务结果。
 
 ## 官方 Pi_05 checkpoint：ManiMux XPolicyLab 异步评测
 
@@ -78,9 +78,15 @@ RoboDojo 的 `Pi_05/deploy.yml` 默认使用 `RoboDojo-sim-arx_x5-joint-0/59999`
 `insert_key: 300` 和 `match_and_pick_from_conveyor: 700`。官方 `deploy.py`
 顺序执行完返回的 chunk 才请求下一个；这里仅将推理时序改为 ManiMux
 `algorithm: manimux`、`inference_schedule: single_inflight`、
-`refill_threshold_s: 0.2`，旧计划执行期间请求下一份 50 步 chunk，响应到达后
+`refill_threshold_s: 0.08`，旧计划执行期间请求下一份 50 步 chunk，响应到达后
 由 `ActionTimeline` 替换后续目标。两任务的英文指令直接读取同次 snapshot 的
 `language.instruction`，不能用任务 ID 替代。
+
+ManiMux 使用仿真时间推进 4 ms 动作 timeline，推理超时仍按真实 monotonic 时间计算；
+Isaac 慢于实时运行时不会在墙钟中提前耗尽 chunk。官方同步评测会先把夹爪预测裁剪至
+`[0, 1]`；ManiMux 的 RoboDojo joint 适配器在模型输出边界执行同样的裁剪。
+任务自身保留 300/700 个实际动作上限；固定延迟可能合并未生效的命令，因此两实验
+分别允许最多 600/1400 条命令提交。未达到任务终止状态仍拒绝写出有效结果。
 
 **模型服务必须来自 `manimux/XPolicyLab`，不能启动 RoboDojo 的 XPolicyLab。**
 `RoboDojo/XPolicyLab/policy/Pi_05/checkpoints` 仅作为只读 checkpoint 来源；
@@ -104,9 +110,14 @@ LOCAL=manimux/manimux/configs/local/asyncsim_pi05.example.yaml
 MODEL_PYTHON=manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python
 PYTHONPATH=manimux "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
   --experiment "$EXPERIMENT" --local "$LOCAL" --check
-PYTHONPATH=manimux "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
+XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH=manimux "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
   --experiment "$EXPERIMENT" --local "$LOCAL"
 ```
+
+单卡同时运行 JAX 模型和 Isaac 时需要禁用 JAX 的默认显存预分配；本机 RTX 5090
+在未禁用时曾因两进程争用显存导致 Isaac reset 失败。runner 的 RoboDojo Python 环境
+还必须安装 ManiMux 的运行依赖（包括 `zarr`）；本机实际验证时以
+`PYTHONPATH=/tmp/asynsim-test-deps:manimux` 使用隔离依赖目录，该目录仅是临时安装。
 
 另开终端启动仿真（RoboDojo conda 环境），模型首个 chunk 到达前不提交
 hold 命令，避免把任务上限消耗在推理等待；有计划时每 4 ms 发送 canonical
@@ -126,7 +137,7 @@ joint target。长推理间隙由 AsyncSim 保持最后目标，TTL 为 35 个�
 仿真服务的 `--task-name`，并重启配对的策略服务：
 
 ```bash
-PYTHONPATH=manimux /home/jw/miniconda3/envs/RoboDojo/bin/python scripts/run_async_benchmark.py \
+PYTHONPATH=/tmp/asynsim-test-deps:manimux /home/jw/miniconda3/envs/RoboDojo/bin/python scripts/run_async_benchmark.py \
   --experiment "$EXPERIMENT" --local "$LOCAL" \
   --task insert_key --policy Pi_05 \
   --checkpoint RoboDojo-sim-arx_x5-joint-0/59999 \
@@ -144,6 +155,10 @@ PYTHONPATH=manimux /home/jw/miniconda3/envs/RoboDojo/bin/python scripts/run_asyn
 上述重叠与替换证据；没有旧计划在推理窗口中的 command ack 或没有新计划
 的 command ack 时返回非零状态。该检查证明命令提交顺序，不证明物理应用
 时刻或任务成功。
+
+本机四组 seed 0 真实结果及证据见 `docs/PI05_EVAL_REPORT.zh-CN.md`；只有输送带
+fixed-delay 的任务 `success_rate` 为 1.0，其余三组为 0.0。单 seed 与无同步基线
+不能用于推断总体成功率或异步惩罚。
 
 ## Profile 与时间语义
 
