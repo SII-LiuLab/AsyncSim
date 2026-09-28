@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
+from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.packet import ActionPacket
 from async_server.health import HealthStatus
 
@@ -219,6 +220,13 @@ class SimulatorLoop:
         if operation == "get_latest":
             packet = self.runtime.get_latest(payload["stream"], sim_ts=payload.get("sim_ts"))
             return None if packet is None else packet.to_dict()
+        if operation == "read_snapshot":
+            return self.runtime.read_snapshot(payload["streams"], sim_ts=payload.get("sim_ts"))
+        if operation == "submit_command":
+            command = payload["command"]
+            if not isinstance(command, CanonicalCommand):
+                raise TypeError("command must be a CanonicalCommand")
+            return self.runtime.submit_command(command)
         if operation == "submit_action":
             packet = payload["packet"]
             if not isinstance(packet, ActionPacket):

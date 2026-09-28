@@ -9,6 +9,7 @@ import math
 from typing import Any
 
 from async_runtime.action_buffer import ActionBuffer, ActionBufferStats
+from async_runtime.canonical_command import CanonicalCommand, CommandBuffer
 from async_runtime.clock import DeterministicClock, SimClock
 from async_runtime.latency import LatencyModel
 from async_runtime.metrics import MetricsRecorder
@@ -36,6 +37,7 @@ ResetHandler = Callable[[], None]
 ResultProvider = Callable[[], Mapping[str, Any]]
 CloseHandler = Callable[[], None]
 StatusProvider = Callable[[], Mapping[str, Any]]
+CommandHandler = Callable[[CanonicalCommand], None]
 
 
 class AsyncEpisodeRuntime:
@@ -59,6 +61,7 @@ class AsyncEpisodeRuntime:
         self.stream_scheduler = StreamScheduler()
         self.action_buffer = ActionBuffer(policy=action_policy)
         self.action_scheduler = ActionScheduler(self.action_buffer)
+        self.command_buffer = CommandBuffer()
         self.metrics_recorder = MetricsRecorder()
         self.state = EpisodeState.CREATED
         self.episode_id: str | None = None
@@ -79,6 +82,30 @@ class AsyncEpisodeRuntime:
         self._closed = False
         self._seq_by_stream: dict[str, int] = {}
         self._last_applied_seq: int | None = None
+        self._command_group_dims: dict[str, int] = {}
+        self._command_handler: CommandHandler | None = None
+        self._command_release: ActionReleaseHandler | None = None
+        self._command_mode: str | None = None
+
+    def set_command_handlers(
+        self,
+        group_dims: Mapping[str, int],
+        apply: CommandHandler,
+        release: ActionReleaseHandler | None = None,
+    ) -> None:
+        if self.state not in (EpisodeState.CREATED, EpisodeState.FINISHED):
+            raise RuntimeError("command layout can only be configured outside an episode")
+        if not group_dims or any(
+            not isinstance(name, str) or not name.strip() or
+            isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0
+            for name, dim in group_dims.items()
+        ):
+            raise ValueError("group_dims must map group names to positive dimensions")
+        if not callable(apply) or (release is not None and not callable(release)):
+            raise TypeError("command handlers must be callable")
+        self._command_group_dims = dict(group_dims)
+        self._command_handler = apply
+        self._command_release = release
 
     def register_stream(
         self,
@@ -175,6 +202,8 @@ class AsyncEpisodeRuntime:
         for latency in self._latency_models.values():
             latency.reset(seed)
         self.action_scheduler.reset(episode_id=self.episode_id)
+        self.command_buffer.reset()
+        self._command_mode = None
         self.metrics_recorder.reset()
         self._last_applied_seq = None
         for handler in self._reset_handlers:
@@ -202,7 +231,10 @@ class AsyncEpisodeRuntime:
         self.metrics_recorder.tick()
 
         if self.state == EpisodeState.RUNNING:
-            self._apply_due_action(sim_ts)
+            if self._command_mode == "canonical":
+                self._apply_due_command(sim_ts)
+            else:
+                self._apply_due_action(sim_ts)
 
         if self._physics_handler is not None:
             self._physics_handler(sim_ts, dt)
@@ -222,13 +254,64 @@ class AsyncEpisodeRuntime:
             return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_mismatch")
         if self.state not in (EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
             return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_not_accepting_actions")
+        if self._command_mode == "canonical":
+            return ActionAck(request_id, packet.episode_id, packet.seq, False, "controller_mode_mismatch")
         try:
             accepted = self.action_scheduler.submit(packet)
         except (ValueError, RuntimeError) as exc:
             return ActionAck(request_id, packet.episode_id, packet.seq, False, str(exc))
         if accepted:
             self.metrics_recorder.record_action_submitted()
+            self._command_mode = "legacy"
         return ActionAck(request_id, packet.episode_id, packet.seq, True, "duplicate" if not accepted else "")
+
+    def submit_command(self, command: CanonicalCommand) -> dict[str, Any]:
+        self._require_episode()
+        reason = "accepted"
+        if command.episode_id != self.episode_id:
+            reason = "episode_mismatch"
+        elif self.state not in (EpisodeState.READY, EpisodeState.RUNNING):
+            reason = "episode_not_accepting_actions"
+        elif self._command_mode == "legacy":
+            reason = "controller_mode_mismatch"
+        elif self._command_handler is None:
+            reason = "unsupported_command"
+        elif set(command.groups) != set(self._command_group_dims) or any(
+            len(command.groups[name]) != dim for name, dim in self._command_group_dims.items()
+        ):
+            reason = "group_mismatch"
+        else:
+            reason = self.command_buffer.submit(command, self.clock.now())
+            if reason == "accepted":
+                self._command_mode = "canonical"
+        return {
+            "episode_id": command.episode_id,
+            "command_seq": command.command_seq,
+            "plan_id": command.plan_id,
+            "accepted": reason in ("accepted", "duplicate"),
+            "reason": reason,
+        }
+
+    def read_snapshot(self, streams: tuple[str, ...], sim_ts: float | None = None) -> dict[str, Any]:
+        self._require_episode()
+        now = self._read_ts(sim_ts)
+        clock_sim_ts = self.clock.now()
+        sample_ns = self.clock.wall_now_ns()
+        packets: dict[str, dict[str, Any]] = {}
+        for stream in streams:
+            packet = self._get_buffer(stream).latest_before(now)
+            self.metrics_recorder.record_stream_read(stream, packet, now)
+            packets[stream] = {
+                "status": "missing" if packet is None else "available",
+                "packet": None if packet is None else packet.to_dict(),
+                "age_s": None if packet is None else max(0.0, now - packet.capture_ts),
+            }
+        return {
+            "episode_id": self.episode_id,
+            "sim_ts": now,
+            "clock_anchor": {"sim_ts": clock_sim_ts, "monotonic_ns": sample_ns},
+            "packets": packets,
+        }
 
     def get_latest(self, stream: str, sim_ts: float | None = None) -> StreamPacket | None:
         buffer = self._get_buffer(stream)
@@ -259,6 +342,11 @@ class AsyncEpisodeRuntime:
         self._require_episode()
         if self.state == EpisodeState.RUNNING:
             self.state = EpisodeState.SAFE_HOLD
+        if self._command_mode == "canonical":
+            if self._command_release is not None:
+                self._command_release()
+            self.command_buffer.pending.clear()
+            self.command_buffer.held = None
         return self.info()
 
     def resume(self) -> EpisodeInfo:
@@ -292,6 +380,12 @@ class AsyncEpisodeRuntime:
             "sim_ts": self.clock.now(),
             "streams": buffer_metrics,
             "actions_buffer": action_stats.to_dict(),
+            "commands": {
+                "mode": self._command_mode,
+                "pending": len(self.command_buffer.pending),
+                "applied_seq": self.command_buffer.applied_seq,
+                "expired": self.command_buffer.expired,
+            },
             "runtime": self.metrics_recorder.snapshot(),
         }
 
@@ -380,6 +474,17 @@ class AsyncEpisodeRuntime:
             self._last_applied_seq = packet.seq
         elif self._hold_handler is not None:
             self._hold_handler(packet)
+
+    def _apply_due_command(self, sim_ts: float) -> None:
+        command, expired_hold = self.command_buffer.tick(sim_ts)
+        if expired_hold and command is None:
+            self.safe_hold()
+            return
+        if command is not None and command.command_seq == self.command_buffer.applied_seq:
+            if self._last_applied_seq != command.command_seq:
+                assert self._command_handler is not None
+                self._command_handler(command)
+                self._last_applied_seq = command.command_seq
 
     def _get_buffer(self, stream: str) -> StreamBuffer:
         try:

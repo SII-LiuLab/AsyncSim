@@ -11,6 +11,7 @@ import signal
 from typing import Any
 
 from async_runtime.packet import ActionPacket, PacketValidationError
+from async_runtime.canonical_command import CanonicalCommand
 from async_server.protocol import ProtocolError, Request, Response
 from async_server.runtime import EpisodeMismatchError, SimulatorLoop, SimulatorLoopError
 from async_server.session import ClientSession, DuplicateRequestError, SessionError, SessionManager
@@ -124,6 +125,25 @@ class AsyncSimServer:
                 sim_ts=self._optional_timestamp(payload.get("sim_ts"), "sim_ts"),
             )
             return {"stream": stream, "packet": packet}
+        if request.op == "read_snapshot":
+            episode_id = session.require_episode()
+            streams = self._streams(payload.get("streams"))
+            for stream in streams:
+                session.require_subscription(stream)
+            return self.simulator.call(
+                "read_snapshot",
+                expected_episode=episode_id,
+                streams=streams,
+                sim_ts=self._optional_timestamp(payload.get("sim_ts"), "sim_ts"),
+            )
+        if request.op == "submit_command":
+            episode_id = session.require_episode()
+            command = CanonicalCommand.from_dict(payload.get("command"))
+            if command.episode_id != episode_id:
+                raise EpisodeMismatchError(
+                    f"command episode {command.episode_id!r} does not match session episode {episode_id!r}"
+                )
+            return self.simulator.call("submit_command", expected_episode=episode_id, command=command)
         if request.op == "submit_action":
             episode_id = session.require_episode()
             raw_packet = payload.get("packet")

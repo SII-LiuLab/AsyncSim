@@ -497,7 +497,9 @@ AsyncSim 原有 `_result.json`、`_async_metrics.json`、`_audit.json` 和 packe
   `submit_command` 两个操作；未知协议版本仍拒绝。`submit_action` 与
   `async_mux` 仍为独立的 legacy 入口，新入口不能暗中走策略动作转换。
 - `read_snapshot` 在 simulator owner loop 的一次命令中锁定 `sim_ts`，
-  返回 `{episode_id, sim_ts, packets}`，其中 `packets` 按请求流名映射
+  返回 `{episode_id, sim_ts, clock_anchor, packets}`；`clock_anchor` 始终
+  记录当前 `(sim_ts, monotonic_ns)`，历史读取不能把过去的 `sim_ts` 与
+  当前 monotonic 时间误配。其中 `packets` 按请求流名映射
   到 `{packet, age_s, status}`。`status` 为 `available` 或 `missing`；
   packet 保留原有 `seq/capture_ts/available_ts/payload`。未来 fallback
   选择由 controller 明确指定，不能伪造新的 capture 时间。

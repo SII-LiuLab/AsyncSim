@@ -10,6 +10,7 @@ from typing import Any
 from websockets.asyncio.client import ClientConnection, connect
 
 from async_runtime.packet import ActionPacket
+from async_runtime.canonical_command import CanonicalCommand
 from async_server.protocol import Request, Response
 from async_server.transport import MsgpackCodec
 
@@ -117,6 +118,18 @@ class AsyncSimClient:
         result = await self.request("get_latest", payload)
         packet = result["packet"]
         return None if packet is None else dict(packet)
+
+    async def read_snapshot(self, streams: Sequence[str], *, sim_ts: float | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"streams": list(streams)}
+        if sim_ts is not None:
+            payload["sim_ts"] = sim_ts
+        return await self.request("read_snapshot", payload)
+
+    async def submit_command(
+        self, command: CanonicalCommand | Mapping[str, Any], *, request_id: str | None = None
+    ) -> dict[str, Any]:
+        raw = command.to_dict() if isinstance(command, CanonicalCommand) else dict(command)
+        return await self.request("submit_command", {"command": raw}, request_id=request_id)
 
     async def submit_action(
         self,
