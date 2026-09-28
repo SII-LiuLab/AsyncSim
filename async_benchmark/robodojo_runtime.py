@@ -10,6 +10,7 @@ from async_benchmark.profile_loader import AsyncProfile
 from async_runtime.adapters import (
     ActionAdapter,
     ActionConverter,
+    CanonicalJointMapper,
     RenderAdapter,
     RoboDojoActionConverter,
     SensorAdapter,
@@ -38,21 +39,32 @@ def build_robodojo_runtime(
     action_converter: ActionConverter | None = None,
     meta_control_factory: Callable[[dict[str, Any]], Any] | None = None,
     seed_transform: SeedTransform | None = None,
+    controller: str = "legacy",
 ) -> RoboDojoRuntimeBundle:
     """绑定观测、动作、任务结束和结果读取，且不让策略接触 ``env``。"""
     obs_manager = getattr(env, "obs_manager", None)
     if obs_manager is None:
         raise TypeError("RoboDojo environment must provide obs_manager")
     render = RenderAdapter(obs_manager)
+    if controller not in {"legacy", "manimux"}:
+        raise ValueError("controller must be legacy or manimux")
+    mapper = CanonicalJointMapper(env.robot_manager) if controller == "manimux" else None
+    if mapper is not None and "proprio.canonical_joint_state" not in profile.streams:
+        raise ValueError("ManiMux controller requires proprio.canonical_joint_state in the profile")
     sensors = SensorAdapter(
         obs_manager,
         env_idx_list=env_idx_list,
         render_adapter=render,
+        stream_extractors=(
+            {"proprio.canonical_joint_state": mapper.state_payload} if mapper is not None else None
+        ),
     )
     runtime = profile.create_runtime({stream: sensors.capture for stream in profile.streams})
     task = TaskAdapter(env)
-    if action_converter is None and callable(getattr(env, "convert_policy_action", None)):
+    if controller == "legacy" and action_converter is None and callable(getattr(env, "convert_policy_action", None)):
         action_converter = RoboDojoActionConverter(env)
+    if controller == "manimux" and action_converter is not None:
+        raise ValueError("canonical controller cannot use a legacy action converter")
 
     def action_complete(indices: tuple[int, ...]) -> None:
         status = task.action_applied(indices)
@@ -65,6 +77,7 @@ def build_robodojo_runtime(
         converter=action_converter,
         meta_control_factory=meta_control_factory,
         on_action_complete=action_complete,
+        canonical_mapper=mapper,
     )
     actions.bind(runtime)
     runtime.set_status_provider(actions.status)

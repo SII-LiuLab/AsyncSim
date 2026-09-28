@@ -8,6 +8,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+from async_runtime.adapters.canonical_joint_mapper import CanonicalJointMapper
+from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.packet import ActionPacket
 
 ControlTarget = Mapping[str, Any]
@@ -41,6 +43,7 @@ class ActionAdapter:
         converter: ActionConverter | None = None,
         meta_control_factory: MetaControlFactory | None = None,
         on_action_complete: ActionCompleteHandler | None = None,
+        canonical_mapper: CanonicalJointMapper | None = None,
     ):
         self.env = env
         self.robot_manager = self._require_attr(env, "robot_manager")
@@ -57,6 +60,11 @@ class ActionAdapter:
         if on_action_complete is not None and not callable(on_action_complete):
             raise TypeError("on_action_complete must be callable or None")
         self.on_action_complete = on_action_complete
+        if canonical_mapper is not None and len(self.env_idx_list) != 1:
+            raise ValueError("canonical joint commands currently require one environment")
+        self.canonical_mapper = canonical_mapper
+        self._canonical_target: dict[str, Any] | None = None
+        self._canonical_fresh = False
         self._pending: dict[int, deque[_ControlStep]] = {env_idx: deque() for env_idx in self.env_idx_list}
         self._pending_packet: dict[int, int] = {}
         self._held: dict[int, dict[str, Any]] = {}
@@ -97,12 +105,39 @@ class ActionAdapter:
         """动作不再有效时停止保持，但保留尚未到期的新动作序列。"""
         self._held.clear()
 
+    def apply_command(self, command: CanonicalCommand) -> None:
+        if self.canonical_mapper is None:
+            raise RuntimeError("canonical joint mapping is not configured")
+        self._canonical_target = self.canonical_mapper.control_target(command)
+        self._canonical_fresh = True
+
+    def release_command(self) -> None:
+        self._canonical_target = None
+        self._canonical_fresh = False
+
     def advance(self, sim_ts: float, dt: float) -> None:
         """应用一帧控制并推进一次物理；无动作时也持续推进。"""
         del sim_ts, dt
         meta_controls: list[Any] = [[] for _ in range(self.num_envs)]
         active = False
         completed: list[int] = []
+        if self.canonical_mapper is not None:
+            if self._canonical_target is not None:
+                env_idx = self.env_idx_list[0]
+                meta_control = self.meta_control_factory(deepcopy(self._canonical_target))
+                meta_control = self.control_manager.update_current_missing_ctrl_info(env_idx, meta_control)
+                self.control_manager.update_prev_control(env_idx, meta_control)
+                meta_controls[env_idx] = meta_control
+                active = True
+                if self._canonical_fresh:
+                    completed.append(env_idx)
+                    self._canonical_fresh = False
+            if active:
+                self.robot_manager.control_robot(meta_control_list=meta_controls)
+            self.env.sim_step(render=False)
+            if completed and self.on_action_complete is not None:
+                self.on_action_complete(tuple(completed))
+            return
         for env_idx in self.env_idx_list:
             if self._pending[env_idx]:
                 step = self._pending[env_idx].popleft()
@@ -133,12 +168,17 @@ class ActionAdapter:
         self._pending_packet.clear()
         self._held.clear()
         self._last_packet_seq = None
+        self.release_command()
 
     def bind(self, runtime: Any) -> None:
         """将动作、物理推进和 reset 生命周期一次性绑定到 runtime。"""
         runtime.set_action_handlers(self.apply, self.hold, self.release)
         runtime.set_physics_handler(self.advance)
         runtime.add_reset_handler(self.reset)
+        if self.canonical_mapper is not None:
+            runtime.set_command_handlers(
+                self.canonical_mapper.group_dims, self.apply_command, self.release_command,
+            )
 
     def pending_steps(self, env_idx: int) -> int:
         env_idx = self._env_index(env_idx)

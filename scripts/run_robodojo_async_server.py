@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import traceback
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ROBODOJO_ROOT = PROJECT_ROOT / "RoboDojo"
@@ -24,6 +25,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--task-name", required=True)
     parser.add_argument("--env-cfg", default="arx_x5")
     parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/zero_delay.yml")
+    parser.add_argument("--controller", choices=("legacy", "manimux"), default="legacy")
     parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
     parser.add_argument("--num-envs", type=int, default=1)
     parser.add_argument("--device-id", type=int, default=0)
@@ -45,16 +47,22 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
     profile = load_profile(args.profile)
 
     def runtime_factory():
-        config = build_robodojo_config(
-            args.task_name,
-            env_cfg_type=args.env_cfg,
-            num_envs=args.num_envs,
-            device_id=args.device_id,
-            eval_seed=args.eval_seed,
-        )
-        env = create_async_robodojo_env(config, simulation_app)
-        bundle = build_robodojo_runtime(env, profile, seed_transform=layout_seed_batch)
-        return bundle.runtime
+        try:
+            config = build_robodojo_config(
+                args.task_name,
+                env_cfg_type=args.env_cfg,
+                num_envs=args.num_envs,
+                device_id=args.device_id,
+                eval_seed=args.eval_seed,
+            )
+            env = create_async_robodojo_env(config, simulation_app)
+            bundle = build_robodojo_runtime(
+                env, profile, seed_transform=layout_seed_batch, controller=args.controller,
+            )
+            return bundle.runtime
+        except BaseException:
+            traceback.print_exc()
+            raise
 
     simulator = SimulatorLoop(
         runtime_factory,

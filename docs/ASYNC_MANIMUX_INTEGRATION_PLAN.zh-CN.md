@@ -554,6 +554,20 @@ AsyncSim 原有 `_result.json`、`_async_metrics.json`、`_audit.json` 和 packe
 模板仍为合成布局，模型 checkpoint、相机 key、真实 RoboDojo state/control
 映射尚需阶段 4 核实，不能以模板通过 loader 推断真实模型推理已验证。
 
+阶段 4 从 RoboDojo 的 `dual_x5` 实现确认每臂 6 个 arm joints、2 个 mimic
+gripper joints；canonical 每臂为 6 个弧度关节位置加 1 个归一化 `[0,1]`
+夹爪值，按已命名的 `left_arm/right_arm` target arm 映射。实际夹爪物理量程
+取自本体的 `gripper_scale`（X5 配置为 `[-0.01, 0.044]`），不由 ManiMux
+猜测。新 `proprio.canonical_joint_state` 读取实测 joint 和 gripper，
+原有 `proprio.joint_state` 与 legacy 控制保持原样。真实 Isaac rollout
+及匹配 checkpoint 仍需具备仿真运行环境时验证。
+
+2026-09-28 本机尝试 `insert_key` 无头 Isaac/AsyncSim 启动，环境构造在
+`RoboDojo/Assets/Robots/x5/curobo.yml` 抛出 `FileNotFoundError`，
+因此未进入 WebSocket ready，更未执行真实 zero-delay rollout。
+阶段 4 现有验证限于 CPU fake RoboDojo 工厂级闭环；缺失资产恢复后还需
+重新检查 state/group 维度、夹爪量程、物理控制与任务结果。
+
 ### 阶段 3：接入 ManiMux policy pipeline
 
 交付内容：

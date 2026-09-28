@@ -197,6 +197,7 @@ class SimulatorLoop:
                 last_error=self._last_error,
             ).to_dict()
             result["action_status"] = self.runtime.action_status()
+            result["canonical_group_dims"] = self.runtime.command_group_dims
             return result
         if operation == "reset":
             result = self.runtime.reset(seed=payload.get("seed"), episode_id=payload.get("episode_id"))

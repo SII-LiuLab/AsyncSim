@@ -86,6 +86,7 @@ class AsyncEpisodeRuntime:
         self._command_handler: CommandHandler | None = None
         self._command_release: ActionReleaseHandler | None = None
         self._command_mode: str | None = None
+        self._last_command_applied: dict[str, Any] | None = None
 
     def set_command_handlers(
         self,
@@ -204,6 +205,7 @@ class AsyncEpisodeRuntime:
         self.action_scheduler.reset(episode_id=self.episode_id)
         self.command_buffer.reset()
         self._command_mode = None
+        self._last_command_applied = None
         self.metrics_recorder.reset()
         self._last_applied_seq = None
         for handler in self._reset_handlers:
@@ -254,8 +256,9 @@ class AsyncEpisodeRuntime:
             return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_mismatch")
         if self.state not in (EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
             return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_not_accepting_actions")
-        if self._command_mode == "canonical":
+        if self._command_handler is not None:
             return ActionAck(request_id, packet.episode_id, packet.seq, False, "controller_mode_mismatch")
+
         try:
             accepted = self.action_scheduler.submit(packet)
         except (ValueError, RuntimeError) as exc:
@@ -264,6 +267,10 @@ class AsyncEpisodeRuntime:
             self.metrics_recorder.record_action_submitted()
             self._command_mode = "legacy"
         return ActionAck(request_id, packet.episode_id, packet.seq, True, "duplicate" if not accepted else "")
+
+    @property
+    def command_group_dims(self) -> dict[str, int]:
+        return dict(self._command_group_dims)
 
     def submit_command(self, command: CanonicalCommand) -> dict[str, Any]:
         self._require_episode()
@@ -385,6 +392,7 @@ class AsyncEpisodeRuntime:
                 "pending": len(self.command_buffer.pending),
                 "applied_seq": self.command_buffer.applied_seq,
                 "expired": self.command_buffer.expired,
+                "last_applied": self._last_command_applied,
             },
             "runtime": self.metrics_recorder.snapshot(),
         }
@@ -485,6 +493,13 @@ class AsyncEpisodeRuntime:
                 assert self._command_handler is not None
                 self._command_handler(command)
                 self._last_applied_seq = command.command_seq
+                self._last_command_applied = {
+                    "plan_id": command.plan_id,
+                    "command_seq": command.command_seq,
+                    "issued_sim_ts": command.issued_sim_ts,
+                    "applied_sim_ts": sim_ts,
+                    "latency_s": sim_ts - command.issued_sim_ts,
+                }
 
     def _get_buffer(self, stream: str) -> StreamBuffer:
         try:

@@ -1,0 +1,10 @@
+extends: zero_delay.yml
+name: manimux_zero_delay
+streams:
+  proprio.canonical_joint_state:
+    rate_hz: 250.0
+    latency_ms: 0.0
+    jitter_ms: 0.0
+    drop_prob: 0.0
+    buffer_size: 32
+    overflow: drop_old
