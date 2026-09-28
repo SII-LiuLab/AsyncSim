@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "manimux"))
 from async_benchmark.manimux_runtime_executor import AsyncSimRuntimeBenchmarkExecutor
 from async_benchmark.profile_loader import CommandProfile, AsyncProfile, ClockProfile, StreamProfile, dump_profile
 from async_benchmark.profile_loader import load_profile
-from async_benchmark.runner import BenchmarkCondition, BenchmarkPlan, BenchmarkRunner
+from async_benchmark.runner import BenchmarkCondition, BenchmarkPlan, BenchmarkRequest, BenchmarkRunner
 from async_benchmark.result_schema import load_json
 from scripts.run_async_benchmark import _parser, _run
 from async_runtime.clock import DeterministicClock
@@ -67,6 +67,14 @@ class UnfinishedRuntime(FinishedRuntime):
         run = super().run_policy(seed=seed, max_steps=max_steps, timeout_s=timeout_s)
         run["asyncsim_result"]["state"] = "running"
         return run
+
+
+class CapturingRuntime(FinishedRuntime):
+    submitted_budget = None
+
+    def run_policy(self, *, seed, max_steps, timeout_s):
+        type(self).submitted_budget = max_steps
+        return super().run_policy(seed=seed, max_steps=3, timeout_s=timeout_s)
 
 
 def profile():
@@ -171,6 +179,23 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
                     stream: spec for stream, spec in loaded.streams.items()
                     if stream != "language.instruction"
                 })
+
+    async def test_pi05_command_budget_can_exceed_task_action_limit(self):
+        experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_insert_key.yaml"
+        local = ROOT / "manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
+        executor = AsyncSimRuntimeBenchmarkExecutor(
+            experiment, local=local, runtime_factory=CapturingRuntime,
+            timeout_s=2, max_actions=10_000,
+        )
+        loaded = load_profile(ROOT / "async_config/profiles/manimux_pi05_fixed_delay.yml")
+        with tempfile.TemporaryDirectory() as directory:
+            request = BenchmarkRequest(
+                "budget-test", "insert_key", 4, BenchmarkCondition.asynchronous(loaded),
+                "Pi_05", "checkpoint", Path(directory),
+            )
+            await executor.run(request)
+            self.assertEqual(executor.config["run"]["max_control_steps"], 300)
+            self.assertEqual(CapturingRuntime.submitted_budget, 600)
 
     async def test_unfinished_episode_is_not_written_as_success(self):
         experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
