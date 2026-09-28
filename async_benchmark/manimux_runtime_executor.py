@@ -48,6 +48,9 @@ class AsyncSimRuntimeBenchmarkExecutor:
         required = {options.get("state_stream", "proprio.joint_state")}
         for sensor in self.config["sensors"]:
             required.update(sensor["options"]["streams"].values())
+        instruction_stream = self.config["run"].get("instruction_stream")
+        if instruction_stream:
+            required.add(instruction_stream)
         missing = required - set(streams)
         if missing:
             raise ValueError(f"profile lacks ManiMux observation streams: {sorted(missing)}")

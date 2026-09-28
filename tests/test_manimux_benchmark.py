@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "manimux"))
 
 from async_benchmark.manimux_runtime_executor import AsyncSimRuntimeBenchmarkExecutor
 from async_benchmark.profile_loader import CommandProfile, AsyncProfile, ClockProfile, StreamProfile, dump_profile
+from async_benchmark.profile_loader import load_profile
 from async_benchmark.runner import BenchmarkCondition, BenchmarkPlan, BenchmarkRunner
 from async_benchmark.result_schema import load_json
 from scripts.run_async_benchmark import _parser, _run
@@ -155,6 +156,19 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
             executor.validate_profile("wrong task", profile().streams)
         with self.assertRaisesRegex(ValueError, "profile lacks"):
             executor.validate_profile("fake AsyncSim joint policy", {"proprio.joint_state": object()})
+
+    async def test_pi05_profiles_require_real_instruction_stream(self):
+        experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_insert_key.yaml"
+        executor = AsyncSimRuntimeBenchmarkExecutor(experiment)
+        for name in ("manimux_pi05_zero_delay", "manimux_pi05_fixed_delay"):
+            loaded = load_profile(ROOT / f"async_config/profiles/{name}.yml")
+            executor.validate_profile("insert_key", loaded.streams)
+            self.assertEqual(loaded.streams["camera.cam_head.rgb"].rate_hz, 25)
+            with self.assertRaisesRegex(ValueError, "language.instruction"):
+                executor.validate_profile("insert_key", {
+                    stream: spec for stream, spec in loaded.streams.items()
+                    if stream != "language.instruction"
+                })
 
     async def test_unfinished_episode_is_not_written_as_success(self):
         experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"

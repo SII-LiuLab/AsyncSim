@@ -1,0 +1,16 @@
+extends: manimux_fixed_delay.yml
+name: manimux_pi05_fixed_delay
+streams:
+  language.instruction:
+    rate_hz: 25.0
+    latency_ms: 0.0
+    jitter_ms: 0.0
+    drop_prob: 0.0
+    buffer_size: 4
+    overflow: drop_old
+  camera.cam_head.rgb:
+    rate_hz: 25.0
+  camera.cam_left_wrist.rgb:
+    rate_hz: 25.0
+  camera.cam_right_wrist.rgb:
+    rate_hz: 25.0
