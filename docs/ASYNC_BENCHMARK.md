@@ -69,6 +69,77 @@ ManiMux request/plan、AsyncSim command ack 与 RoboDojo action count。
 未终止的 episode 不会写成成功结果。当前只完成 fake policy 和真实 Isaac
 短程保位验证，尚无匹配 checkpoint 的任务成功率对比。
 
+## 官方 Pi_05 checkpoint：ManiMux XPolicyLab 异步评测
+
+RoboDojo 的 `Pi_05/deploy.yml` 默认使用 `RoboDojo-sim-arx_x5-joint-0/59999`
+（本地下载目录）、训练配置 `pi05_base_aloha_full_sim_arx-x5_seed_0`、
+`repo_id: arx_x5_sim`、`action_type: joint`；模型返回 50 步绝对关节目标。
+官方 `arx_x5` 仿真 `dt=0.004`、`decimation=1`，任务 action 上限分别为
+`insert_key: 300` 和 `match_and_pick_from_conveyor: 700`。官方 `deploy.py`
+顺序执行完返回的 chunk 才请求下一个；这里仅将推理时序改为 ManiMux
+`algorithm: manimux`、`inference_schedule: single_inflight`、
+`refill_threshold_s: 0.2`，旧计划执行期间请求下一份 50 步 chunk，响应到达后
+由 `ActionTimeline` 替换后续目标。两任务的英文指令直接读取同次 snapshot 的
+`language.instruction`，不能用任务 ID 替代。
+
+**模型服务必须来自 `manimux/XPolicyLab`，不能启动 RoboDojo 的 XPolicyLab。**
+`RoboDojo/XPolicyLab/policy/Pi_05/checkpoints` 仅作为只读 checkpoint 来源；
+ManiMux 的示例 station 将其解析为绝对 `model_path` 和 `norm_stats_path`。
+服务启动后的 `HELLO` 会报告实际加载的这两个路径和模型合同，ManiMux
+在执行任何命令前检查 `policy.expected_backend`。示例 station 只适用于当前
+AsyncSim/RoboDojo/ManiMux 并列的工作目录；其他部署应复制并调整自己的私有 station。
+
+先在 `manimux/XPolicyLab/policy/Pi_05/openpi` 按锁文件安装模型环境，并
+在该环境安装 `manimux/XPolicyLab`。以下命令均从 AsyncSim 仓库根目录执行，
+`uv` 应在 `PATH`；模型服务和 benchmark 使用同一实验及 station：
+
+```bash
+cd manimux/XPolicyLab/policy/Pi_05/openpi
+uv sync --frozen --group lerobot
+uv pip install --python .venv/bin/python -e ../../..
+cd ../../../../..
+
+EXPERIMENT=manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_insert_key.yaml
+LOCAL=manimux/manimux/configs/local/asyncsim_pi05.example.yaml
+MODEL_PYTHON=manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python
+PYTHONPATH=manimux "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
+  --experiment "$EXPERIMENT" --local "$LOCAL" --check
+PYTHONPATH=manimux "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
+  --experiment "$EXPERIMENT" --local "$LOCAL"
+```
+
+另开终端启动仿真（RoboDojo conda 环境），模型首个 chunk 到达前不提交
+hold 命令，避免把任务上限消耗在推理等待；有计划时每 4 ms 发送 canonical
+joint target。长推理间隙由 AsyncSim 保持最后目标，TTL 为 35 个仿真秒，
+超过该窗口进入服务端安全保持；这不同于官方同步评测暂停物理时间的行为：
+
+```bash
+/home/jw/miniconda3/envs/RoboDojo/bin/python scripts/run_robodojo_async_server.py \
+  --task-name insert_key --env-cfg arx_x5 \
+  --profile async_config/profiles/manimux_pi05_zero_delay.yml \
+  --eval-seed 0 --num-envs 1 --device-id 0 \
+  --host 127.0.0.1 --port 18765 --tick-interval 0.004 --headless --enable_cameras
+```
+
+第三个终端执行 eval；固定延迟时将上述两处 profile 都替换成
+`manimux_pi05_fixed_delay.yml`，切换任务时同步替换 experiment、`--task` 和
+仿真服务的 `--task-name`，并重启配对的策略服务：
+
+```bash
+PYTHONPATH=manimux /home/jw/miniconda3/envs/RoboDojo/bin/python scripts/run_async_benchmark.py \
+  --experiment "$EXPERIMENT" --local "$LOCAL" \
+  --task insert_key --policy Pi_05 \
+  --checkpoint RoboDojo-sim-arx_x5-joint-0/59999 \
+  --profile async_config/profiles/manimux_pi05_zero_delay.yml \
+  --seeds 0 --output async_eval_result/pi05
+```
+
+核验 `_audit.json` 的 `inference_submitted`、`command_ack`、
+`plan_committed` 顺序：同一个在途推理窗口里，应继续见到旧 `plan_id` 的命令，
+新响应提交后见到新 `plan_id` 的命令。`issued_sim_ts` 是命令发送时的仿真时间；
+有注入延迟时，`apply_after_sim_ts` 是发送值，不是实际应用时刻。只在
+`_result.json` 完整写出且 episode 终止后统计任务成功率。
+
 ## Profile 与时间语义
 
 可直接使用三组配置：
