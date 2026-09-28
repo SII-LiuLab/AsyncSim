@@ -18,7 +18,6 @@ from async_benchmark.result_schema import (
     build_async_metrics,
     profile_sha256,
 )
-from async_mux.audit import AuditRecorder
 from async_runtime.packet import StreamPacket
 
 
@@ -105,7 +104,7 @@ class EpisodeOutcome:
     termination_reason: str = ""
     extra: Mapping[str, Any] = field(default_factory=dict)
     runtime_metrics: Mapping[str, Any] = field(default_factory=dict)
-    audit: AuditRecorder | Mapping[str, Any] | None = None
+    audit: Mapping[str, Any] | None = None
     packets: Sequence[StreamPacket | Mapping[str, Any]] = ()
 
     def result(self) -> EpisodeResult:

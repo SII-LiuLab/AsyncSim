@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 
-from async_runtime.packet import ActionPacket, StreamPacket
+from async_runtime.packet import StreamPacket
 
 
 @dataclass(slots=True)
@@ -28,10 +28,10 @@ class MetricsRecorder:
 
     def reset(self) -> None:
         self._streams: dict[str, _StreamMetrics] = {}
-        self._actions_submitted = 0
-        self._actions_applied = 0
-        self._actions_expired = 0
-        self._action_latencies: list[float] = []
+        self._commands_submitted = 0
+        self._commands_applied = 0
+        self._commands_expired = 0
+        self._command_latencies: list[float] = []
         self._ticks = 0
 
     def tick(self) -> None:
@@ -73,25 +73,25 @@ class MetricsRecorder:
         if fallback:
             stats.fallbacks += 1
 
-    def record_action_submitted(self) -> None:
-        self._actions_submitted += 1
+    def record_command_submitted(self) -> None:
+        self._commands_submitted += 1
 
-    def record_action_applied(self, packet: ActionPacket, sim_ts: float) -> None:
+    def record_command_applied(self, issued_sim_ts: float, sim_ts: float) -> None:
         sim_ts = self._finite(sim_ts, "sim_ts")
-        self._actions_applied += 1
-        self._action_latencies.append(max(0.0, sim_ts - packet.issued_ts))
+        self._commands_applied += 1
+        self._command_latencies.append(max(0.0, sim_ts - issued_sim_ts))
 
-    def record_action_expired(self, count: int = 1) -> None:
-        self._actions_expired += self._positive_int(count, "count")
+    def record_command_expired(self, count: int = 1) -> None:
+        self._commands_expired += self._positive_int(count, "count")
 
     def snapshot(self) -> dict[str, object]:
         return {
             "ticks": self._ticks,
-            "actions": {
-                "submitted": self._actions_submitted,
-                "applied": self._actions_applied,
-                "expired": self._actions_expired,
-                "latency_s": self._distribution(self._action_latencies),
+            "commands": {
+                "submitted": self._commands_submitted,
+                "applied": self._commands_applied,
+                "expired": self._commands_expired,
+                "latency_s": self._distribution(self._command_latencies),
             },
             "streams": {
                 name: {

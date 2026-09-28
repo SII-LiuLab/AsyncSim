@@ -16,7 +16,6 @@ from typing import Any
 import yaml
 
 from async_benchmark.profile_loader import AsyncProfile
-from async_mux.audit import AuditRecorder
 from async_runtime.packet import StreamPacket
 
 SCHEMA_VERSION = 1
@@ -131,7 +130,7 @@ class BenchmarkArtifacts:
     result: EpisodeResult
     async_metrics: Mapping[str, Any]
     profile: AsyncProfile | Mapping[str, Any]
-    audit: AuditRecorder | Mapping[str, Any] | None = None
+    audit: Mapping[str, Any] | None = None
     packets: Sequence[StreamPacket | Mapping[str, Any]] = ()
 
     def write(self, directory: str | Path) -> Path:
@@ -144,8 +143,7 @@ class BenchmarkArtifacts:
         profile_data = self.profile.to_dict() if isinstance(self.profile, AsyncProfile) else dict(self.profile)
         _write_yaml(target / "_profile.yml", profile_data)
         if self.audit is not None:
-            audit_data = self.audit.to_dict() if isinstance(self.audit, AuditRecorder) else dict(self.audit)
-            _write_json(target / "_audit.json", audit_data)
+            _write_json(target / "_audit.json", dict(self.audit))
         if self.packets:
             _write_packet_index(target / "packets" / "index.jsonl", self.packets)
         return target
@@ -159,7 +157,7 @@ def profile_sha256(profile: AsyncProfile | Mapping[str, Any]) -> str:
 
 def build_async_metrics(
     runtime_metrics: Mapping[str, Any] | None,
-    audit: AuditRecorder | Mapping[str, Any] | None = None,
+    audit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """将 runtime、buffer 和 ManiMux 选帧指标合并为稳定 schema。"""
     raw = {} if runtime_metrics is None else dict(runtime_metrics)
@@ -215,9 +213,8 @@ def build_async_metrics(
             "buffer": _json_value(buffer),
         }
 
-    runtime_actions = _optional_mapping(runtime.get("actions"))
-    action_buffer = _optional_mapping(raw.get("actions_buffer"))
-    action_events = [item for item in audit_data.get("actions", []) if isinstance(item, Mapping)]
+    runtime_commands = _optional_mapping(runtime.get("commands"))
+    command_acks = [item for item in audit_data.get("actions", []) if isinstance(item, Mapping)]
     metrics = {
         "schema_version": SCHEMA_VERSION,
         "episode_id": raw.get("episode_id") or audit_data.get("episode_id"),
@@ -225,18 +222,17 @@ def build_async_metrics(
         "sim_ts": raw.get("sim_ts"),
         "ticks": _counter(runtime.get("ticks")),
         "streams": streams,
-        "actions": {
-            "submitted": _counter(runtime_actions.get("submitted")),
-            "applied": _counter(runtime_actions.get("applied")),
-            "expired": _counter(runtime_actions.get("expired")),
-            "latency_s": _json_value(runtime_actions.get("latency_s", _distribution([]))),
-            "buffer": _json_value(action_buffer),
-            "audit_submissions": len(action_events),
-            "audit_rejected": sum(not bool(item.get("accepted")) for item in action_events),
+        "commands": {
+            "submitted": _counter(runtime_commands.get("submitted")),
+            "applied": _counter(runtime_commands.get("applied")),
+            "expired": _counter(runtime_commands.get("expired")),
+            "latency_s": _json_value(runtime_commands.get("latency_s", _distribution([]))),
+            "audit_submissions": len(command_acks),
+            "audit_rejected": sum(not bool(item.get("accepted")) for item in command_acks),
         },
     }
     if isinstance(raw.get("commands"), Mapping):
-        metrics["commands"] = _json_value(raw["commands"])
+        metrics["commands"].update(_json_value(raw["commands"]))
     return metrics
 
 
@@ -247,13 +243,11 @@ def load_json(path: str | Path) -> dict[str, Any]:
     return value
 
 
-def _audit_dict(audit: AuditRecorder | Mapping[str, Any] | None) -> dict[str, Any]:
+def _audit_dict(audit: Mapping[str, Any] | None) -> dict[str, Any]:
     if audit is None:
         return {}
-    if isinstance(audit, AuditRecorder):
-        return audit.to_dict()
     if not isinstance(audit, Mapping):
-        raise TypeError("audit must be an AuditRecorder, mapping or None")
+        raise TypeError("audit must be a mapping or None")
     return dict(audit)
 
 

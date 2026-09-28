@@ -11,7 +11,6 @@ from typing import Any
 
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
 from async_runtime.canonical_command import CanonicalCommand
-from async_runtime.packet import ActionPacket
 from async_server.health import HealthStatus
 
 
@@ -196,7 +195,6 @@ class SimulatorLoop:
                 episode=episode,
                 last_error=self._last_error,
             ).to_dict()
-            result["action_status"] = self.runtime.action_status()
             result["canonical_group_dims"] = self.runtime.command_group_dims
             return result
         if operation == "reset":
@@ -228,11 +226,6 @@ class SimulatorLoop:
             if not isinstance(command, CanonicalCommand):
                 raise TypeError("command must be a CanonicalCommand")
             return self.runtime.submit_command(command)
-        if operation == "submit_action":
-            packet = payload["packet"]
-            if not isinstance(packet, ActionPacket):
-                raise TypeError("packet must be an ActionPacket")
-            return self.runtime.submit_action(packet, request_id=payload.get("request_id")).to_dict()
         if operation == "get_metrics":
             return self.runtime.metrics()
         if operation == "get_result":

@@ -10,7 +10,7 @@ import numpy as np
 from async_client import AsyncSimClient, AsyncSimRemoteError
 from async_runtime.clock import DeterministicClock
 from async_runtime.episode import AsyncEpisodeRuntime
-from async_runtime.packet import ActionPacket
+from async_runtime.canonical_command import CanonicalCommand
 from async_server.protocol import Request
 from async_server.runtime import SimulatorLoop
 from async_server.server import AsyncSimServer
@@ -21,6 +21,7 @@ def make_runtime() -> AsyncEpisodeRuntime:
     runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
     runtime.register_stream("proprio", 100.0, lambda stream, ts: {"stream": stream, "ts": ts}, capacity=16)
     runtime.register_stream("camera.front.rgb", 20.0, lambda _stream, ts: {"frame_ts": ts}, capacity=4)
+    runtime.set_command_handlers({"arm": 1}, lambda _command: None)
     runtime.set_result_provider(lambda: {"success_rate": 0.0, "score": 25.0, "episode_count": 1})
     return runtime
 
@@ -121,7 +122,7 @@ class SimulatorLoopTests(unittest.TestCase):
             self.assertEqual({packet["episode_id"] for packet in second_packets}, {second["episode_id"]})
             self.assertEqual(second_packets[0]["seq"], 0)
             metrics = simulator.call("get_metrics", expected_episode=second["episode_id"])
-            self.assertEqual(metrics["runtime"]["actions"]["submitted"], 0)
+            self.assertEqual(metrics["runtime"]["commands"]["submitted"], 0)
         finally:
             simulator.close()
 
@@ -149,15 +150,21 @@ class ServerDispatchTests(unittest.TestCase):
         self.assertFalse(conflicting.ok)
         self.assertEqual(conflicting.error["code"], "duplicate_request")
 
-    def test_unknown_stream_and_invalid_action_return_errors(self) -> None:
+    def test_unknown_stream_and_invalid_command_return_errors(self) -> None:
         self.assertTrue(self.request("reset", "reset").ok)
         unknown = self.request("subscribe", "subscribe", {"streams": ["missing"]})
         self.assertFalse(unknown.ok)
         self.assertEqual(unknown.error["code"], "unknown_stream")
 
-        invalid = self.request("action", "submit_action", {"packet": {"seq": 1}})
+        invalid = self.request("command", "submit_command", {"command": {"command_seq": 1}})
         self.assertFalse(invalid.ok)
         self.assertEqual(invalid.error["code"], "invalid_request")
+
+        unsupported = self.server.handle_raw(self.session.session_id, {
+            "request_id": "legacy", "op": "submit_action", "payload": {}, "version": "v1",
+        })
+        self.assertFalse(unsupported.ok)
+        self.assertEqual(unsupported.error["code"], "invalid_request")
 
 
 class ThreadedTransportTests(unittest.TestCase):
@@ -217,16 +224,12 @@ class TransportClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"]["score"], 25.0)
 
         now = (await first.health())["episode"]["sim_ts"]
-        action = ActionPacket(
-            episode_id=episode["episode_id"],
-            seq=1,
-            issued_ts=now,
-            apply_after=now,
-            action={"target": [0.0]},
+        command = CanonicalCommand(
+            episode["episode_id"], 1, now, now, now + 1.0, "test", "joint_position", {"arm": (0.0,)},
         )
-        ack = await first.submit_action(action)
+        ack = await first.submit_command(command)
         self.assertTrue(ack["accepted"])
-        duplicate = await first.submit_action(action)
+        duplicate = await first.submit_command(command)
         self.assertTrue(duplicate["accepted"])
         self.assertEqual(duplicate["reason"], "duplicate")
 

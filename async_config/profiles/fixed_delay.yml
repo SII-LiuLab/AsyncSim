@@ -10,5 +10,5 @@ streams:
     latency_ms: 100.0
   camera.cam_right_wrist.rgb:
     latency_ms: 100.0
-actions:
+commands:
   apply_delay_ms: 20.0

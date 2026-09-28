@@ -5,9 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from async_benchmark import ManiMuxBenchmarkExecutor, RoboDojoResultExecutor
+from async_benchmark import RoboDojoResultExecutor
 from async_benchmark.profile_loader import (
-    ActionProfile,
+    CommandProfile,
     AsyncProfile,
     ClockProfile,
     ProfileValidationError,
@@ -23,15 +23,7 @@ from async_benchmark.runner import (
     EpisodeOutcome,
 )
 from async_benchmark.summarize import summarize_runs, write_summary
-from async_client import AsyncSimClient
-from async_mux import AsyncMuxInterface
-from async_mux.audit import ActionAudit, AuditRecorder, FrameSelection, SnapshotAudit
-from async_runtime.clock import DeterministicClock
-from async_runtime.episode import AsyncEpisodeRuntime
 from async_runtime.packet import StreamPacket
-from async_server.runtime import SimulatorLoop
-from async_server.server import AsyncSimServer
-from async_server.transport import WebSocketTransport
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,18 +39,14 @@ class ProfileLoaderTests(unittest.TestCase):
         self.assertEqual(delayed.streams["camera.cam_head.rgb"].latency_ms, 80.0)
         self.assertEqual(delayed.streams["proprio"].latency_ms, 3.0)
         self.assertEqual(jitter.streams["camera.cam_left_wrist.rgb"].jitter_ms, 30.0)
-        self.assertEqual(jitter.actions.expires_after_ms, 200.0)
+        self.assertEqual(jitter.commands.apply_delay_ms, 20.0)
 
         producers = {name: (lambda stream, ts: {"stream": stream, "ts": ts}) for name in delayed.streams}
         runtime = delayed.create_runtime(producers)
         self.assertEqual(runtime.physics_dt, 0.004)
-        self.assertEqual(runtime.action_buffer.policy, "latest_wins")
+        self.assertAlmostEqual(runtime.command_delay_s, 0.02)
         self.assertEqual(runtime.stream_scheduler.registrations()["proprio"], 250.0)
         self.assertEqual(runtime._latency_models["camera.cam_head.rgb"].latency_s, 0.08)
-        self.assertEqual(delayed.actions.timestamps(1.0), (1.02, None))
-        apply_after, expires_at = jitter.actions.timestamps(1.0)
-        self.assertAlmostEqual(apply_after, 1.02)
-        self.assertAlmostEqual(expires_at, 1.22)
 
     def test_profile_rejects_unknown_fields_and_extends_cycles(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -98,27 +86,18 @@ class FakeExecutor:
                 payload={0: {"joint": [0.0]}},
             )
             packets = (packet,)
-            audit = AuditRecorder()
-            audit.reset(episode_id)
-            audit.record_snapshot(
-                SnapshotAudit(
-                    snapshot_id=0,
-                    episode_id=episode_id,
-                    snapshot_ts=0.2,
-                    selections=(
-                        FrameSelection(
-                            stream="proprio",
-                            source="fresh",
-                            read_ts=0.2,
-                            seq=0,
-                            capture_ts=0.1,
-                            available_ts=0.1,
-                            age_s=0.1,
-                        ),
-                    ),
-                )
-            )
-            audit.record_action(ActionAudit(episode_id, 0, 0.2, 0.2, None, True))
+            audit = {
+                "episode_id": episode_id,
+                "snapshots": [{
+                    "snapshot_id": 0, "episode_id": episode_id, "snapshot_ts": 0.2,
+                    "selections": [{
+                        "stream": "proprio", "source": "fresh", "seq": 0,
+                        "capture_ts": 0.1, "available_ts": 0.1, "age_s": 0.1,
+                    }],
+                }],
+                "actions": [{"episode_id": episode_id, "command_seq": 0, "accepted": True,
+                             "apply_after_sim_ts": 0.2}],
+            }
             runtime_metrics = {
                 "episode_id": episode_id,
                 "state": "finished",
@@ -133,16 +112,9 @@ class FakeExecutor:
                         "misses": 0,
                     }
                 },
-                "actions_buffer": {
-                    "submitted": 1,
-                    "duplicate": 0,
-                    "expired": 0,
-                    "applied": 1,
-                    "rejected_stale": 0,
-                },
                 "runtime": {
                     "ticks": 250,
-                    "actions": {
+                    "commands": {
                         "submitted": 1,
                         "applied": 1,
                         "expired": 0,
@@ -172,83 +144,6 @@ class FakeExecutor:
             audit=audit,
             packets=packets,
         )
-
-
-class DemoModelClient:
-    def call(self, func_name=None, obs=None, **kwargs):
-        del obs, kwargs
-        if func_name == "get_action":
-            return [{"target": 1}]
-        return None
-
-
-class ManiMuxExecutorIntegrationTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        self.profile = AsyncProfile(
-            schema_version=1,
-            name="integration",
-            condition="async_zero_delay",
-            clock=ClockProfile("deterministic", 1.0, 0.01),
-            actions=ActionProfile("latest_wins", True, 0.0, None),
-            streams={"proprio": StreamProfile(100.0, 0.0, 0.0, 0.0, 16, "drop_old")},
-        )
-
-        def runtime_factory():
-            runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
-            runtime.register_stream(
-                "proprio",
-                100.0,
-                lambda _stream, ts: {0: {"joint_state": [ts]}},
-                capacity=16,
-            )
-            completed = {"value": False}
-
-            def apply(_packet):
-                completed["value"] = True
-                runtime.mark_done(True)
-
-            runtime.set_action_handlers(apply=apply)
-            runtime.set_result_provider(
-                lambda: {
-                    "success_rate": 1.0 if completed["value"] else 0.0,
-                    "score": 100.0 if completed["value"] else 0.0,
-                    "episode_count": 1 if completed["value"] else 0,
-                    "action_count": int(completed["value"]),
-                }
-            )
-            return runtime
-
-        self.simulator = SimulatorLoop(runtime_factory, tick_interval_s=0.001)
-        self.simulator.start()
-        self.transport = WebSocketTransport(AsyncSimServer(self.simulator), port=0)
-        await self.transport.start()
-
-    async def asyncTearDown(self) -> None:
-        await self.transport.close()
-        self.simulator.close()
-
-    async def test_executor_runs_policy_through_real_manimux_transport(self) -> None:
-        executor = ManiMuxBenchmarkExecutor(
-            lambda _request: AsyncMuxInterface(AsyncSimClient(self.transport.uri)),
-            lambda _request: DemoModelClient(),
-            timeout_s=2.0,
-        )
-        plan = BenchmarkPlan(
-            task="insert_key",
-            seeds=(0,),
-            policy="demo_policy",
-            checkpoint="demo",
-            conditions=(BenchmarkCondition.asynchronous(self.profile),),
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            (run_directory,) = await BenchmarkRunner(executor, directory).run(plan)
-            result = json.loads((run_directory / "_result.json").read_text())
-            metrics = json.loads((run_directory / "_async_metrics.json").read_text())
-
-        self.assertEqual(result["success_rate"], 1.0)
-        self.assertEqual(result["action_count"], 1)
-        self.assertGreater(result["policy_inference_time_s"], 0.0)
-        self.assertEqual(metrics["actions"]["applied"], 1)
 
 
 class BenchmarkRunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -318,7 +213,7 @@ class BenchmarkRunnerTests(unittest.IsolatedAsyncioTestCase):
             trace = ReplayTrace.load(async_path)
             trace.require_consistent()
             self.assertEqual(trace.latest_before("proprio", 0.2).seq, 0)
-            self.assertEqual([event.kind for event in trace.events()], ["packet_available", "action_apply_after"])
+            self.assertEqual([event.kind for event in trace.events()], ["packet_available", "command_apply_after"])
             metrics = json.loads((async_path / "_async_metrics.json").read_text())
             self.assertEqual(metrics["streams"]["proprio"]["selection_age_s"]["count"], 1)
 

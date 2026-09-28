@@ -9,7 +9,6 @@ from typing import Any
 
 from websockets.asyncio.client import ClientConnection, connect
 
-from async_runtime.packet import ActionPacket
 from async_runtime.canonical_command import CanonicalCommand
 from async_server.protocol import Request, Response
 from async_server.transport import MsgpackCodec
@@ -130,15 +129,6 @@ class AsyncSimClient:
     ) -> dict[str, Any]:
         raw = command.to_dict() if isinstance(command, CanonicalCommand) else dict(command)
         return await self.request("submit_command", {"command": raw}, request_id=request_id)
-
-    async def submit_action(
-        self,
-        packet: ActionPacket | Mapping[str, Any],
-        *,
-        request_id: str | None = None,
-    ) -> dict[str, Any]:
-        raw_packet = packet.to_dict() if isinstance(packet, ActionPacket) else dict(packet)
-        return await self.request("submit_action", {"packet": raw_packet}, request_id=request_id)
 
     async def get_metrics(self) -> dict[str, Any]:
         return await self.request("get_metrics")

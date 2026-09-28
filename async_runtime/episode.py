@@ -9,13 +9,12 @@ import math
 from dataclasses import replace
 from typing import Any
 
-from async_runtime.action_buffer import ActionBuffer, ActionBufferStats
 from async_runtime.canonical_command import CanonicalCommand, CommandBuffer
 from async_runtime.clock import DeterministicClock, SimClock
 from async_runtime.latency import LatencyModel
 from async_runtime.metrics import MetricsRecorder
-from async_runtime.packet import ActionAck, ActionPacket, EpisodeInfo, StreamPacket
-from async_runtime.scheduler import ActionScheduler, StreamScheduler
+from async_runtime.packet import EpisodeInfo, StreamPacket
+from async_runtime.scheduler import StreamScheduler
 from async_runtime.stream_buffer import StreamBuffer
 
 
@@ -31,7 +30,6 @@ class EpisodeState(StrEnum):
 
 
 SensorProducer = Callable[[str, float], Any]
-ActionHandler = Callable[[ActionPacket], None]
 ActionReleaseHandler = Callable[[], None]
 PhysicsHandler = Callable[[float, float], None]
 ResetHandler = Callable[[], None]
@@ -42,10 +40,10 @@ CommandHandler = Callable[[CanonicalCommand], None]
 
 
 class AsyncEpisodeRuntime:
-    """在不导入仿真器代码的情况下驱动带时间戳的数据流和动作。
+        """在不导入仿真器代码的情况下驱动带时间戳的数据流和命令。
 
-    适配器为每条数据流注册生产器，并按需注册动作处理器。``tick`` 负责推进
-    时钟、应用动作、采集到期的传感器事件并记录指标。因此可以围绕该类接入
+        适配器为每条数据流注册生产器，并注册 canonical command 处理器。``tick`` 负责推进
+        时钟、应用命令、采集到期的传感器事件并记录指标。因此可以围绕该类接入
     Isaac Sim，而无需改变数据包或调度语义。
     """
 
@@ -53,7 +51,6 @@ class AsyncEpisodeRuntime:
         self,
         clock: SimClock | None = None,
         physics_dt: float = 0.004,
-        action_policy: str = "latest_wins",
         command_delay_s: float = 0.0,
     ):
         if not math.isfinite(physics_dt) or physics_dt <= 0.0:
@@ -64,8 +61,6 @@ class AsyncEpisodeRuntime:
             raise ValueError("command_delay_s must be finite and non-negative")
         self.command_delay_s = float(command_delay_s)
         self.stream_scheduler = StreamScheduler()
-        self.action_buffer = ActionBuffer(policy=action_policy)
-        self.action_scheduler = ActionScheduler(self.action_buffer)
         self.command_buffer = CommandBuffer()
         self.metrics_recorder = MetricsRecorder()
         self.state = EpisodeState.CREATED
@@ -76,12 +71,8 @@ class AsyncEpisodeRuntime:
         self._pending_stream_packets: dict[str, list[StreamPacket]] = {}
         self._latency_models: dict[str, LatencyModel] = {}
         self._producers: dict[str, SensorProducer] = {}
-        self._action_handler: ActionHandler | None = None
-        self._hold_handler: ActionHandler | None = None
-        self._release_handler: ActionReleaseHandler | None = None
         self._physics_handler: PhysicsHandler | None = None
         self._result_provider: ResultProvider | None = None
-        self._status_provider: StatusProvider | None = None
         self._reset_handlers: list[ResetHandler] = []
         self._close_handlers: list[CloseHandler] = []
         self._closed = False
@@ -90,7 +81,6 @@ class AsyncEpisodeRuntime:
         self._command_group_dims: dict[str, int] = {}
         self._command_handler: CommandHandler | None = None
         self._command_release: ActionReleaseHandler | None = None
-        self._command_mode: str | None = None
         self._last_command_applied: dict[str, Any] | None = None
 
     def set_command_handlers(
@@ -136,16 +126,6 @@ class AsyncEpisodeRuntime:
         self._seq_by_stream[stream] = 0
         self.stream_scheduler.register(stream, rate_hz)
 
-    def set_action_handlers(
-        self,
-        apply: ActionHandler | None = None,
-        hold: ActionHandler | None = None,
-        release: ActionReleaseHandler | None = None,
-    ) -> None:
-        self._action_handler = apply
-        self._hold_handler = hold
-        self._release_handler = release
-
     def set_physics_handler(self, handler: PhysicsHandler | None = None) -> None:
         """注册每个运行时 tick 唯一调用的仿真推进函数。"""
         if handler is not None and not callable(handler):
@@ -171,12 +151,6 @@ class AsyncEpisodeRuntime:
         if provider is not None and not callable(provider):
             raise TypeError("result provider must be callable or None")
         self._result_provider = provider
-
-    def set_status_provider(self, provider: StatusProvider | None = None) -> None:
-        """注册适配器执行状态，用于兼容策略判断动作块是否消费完成。"""
-        if provider is not None and not callable(provider):
-            raise TypeError("status provider must be callable or None")
-        self._status_provider = provider
 
     def close(self) -> None:
         """按注册顺序释放仿真资源；重复调用不会再次释放。"""
@@ -207,9 +181,7 @@ class AsyncEpisodeRuntime:
             self._seq_by_stream[stream] = 0
         for latency in self._latency_models.values():
             latency.reset(seed)
-        self.action_scheduler.reset(episode_id=self.episode_id)
         self.command_buffer.reset()
-        self._command_mode = None
         self._last_command_applied = None
         self.metrics_recorder.reset()
         self._last_applied_seq = None
@@ -238,10 +210,7 @@ class AsyncEpisodeRuntime:
         self.metrics_recorder.tick()
 
         if self.state == EpisodeState.RUNNING:
-            if self._command_mode == "canonical":
-                self._apply_due_command(sim_ts)
-            else:
-                self._apply_due_action(sim_ts)
+            self._apply_due_command(sim_ts)
 
         if self._physics_handler is not None:
             self._physics_handler(sim_ts, dt)
@@ -254,25 +223,6 @@ class AsyncEpisodeRuntime:
         self._deliver_pending_streams(sim_ts)
         return packets
 
-    def submit_action(self, packet: ActionPacket, request_id: str | None = None) -> ActionAck:
-        request_id = request_id or f"action-{packet.seq}"
-        self._require_episode()
-        if packet.episode_id != self.episode_id:
-            return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_mismatch")
-        if self.state not in (EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
-            return ActionAck(request_id, packet.episode_id, packet.seq, False, "episode_not_accepting_actions")
-        if self._command_handler is not None:
-            return ActionAck(request_id, packet.episode_id, packet.seq, False, "controller_mode_mismatch")
-
-        try:
-            accepted = self.action_scheduler.submit(packet)
-        except (ValueError, RuntimeError) as exc:
-            return ActionAck(request_id, packet.episode_id, packet.seq, False, str(exc))
-        if accepted:
-            self.metrics_recorder.record_action_submitted()
-            self._command_mode = "legacy"
-        return ActionAck(request_id, packet.episode_id, packet.seq, True, "duplicate" if not accepted else "")
-
     @property
     def command_group_dims(self) -> dict[str, int]:
         return dict(self._command_group_dims)
@@ -283,9 +233,7 @@ class AsyncEpisodeRuntime:
         if command.episode_id != self.episode_id:
             reason = "episode_mismatch"
         elif self.state not in (EpisodeState.READY, EpisodeState.RUNNING):
-            reason = "episode_not_accepting_actions"
-        elif self._command_mode == "legacy":
-            reason = "controller_mode_mismatch"
+            reason = "episode_not_accepting_commands"
         elif self._command_handler is None:
             reason = "unsupported_command"
         elif set(command.groups) != set(self._command_group_dims) or any(
@@ -301,7 +249,9 @@ class AsyncEpisodeRuntime:
                 )
             )
             if reason == "accepted":
-                self._command_mode = "canonical"
+                self.metrics_recorder.record_command_submitted()
+            elif reason == "expired":
+                self.metrics_recorder.record_command_expired()
         return {
             "episode_id": command.episode_id,
             "command_seq": command.command_seq,
@@ -360,11 +310,10 @@ class AsyncEpisodeRuntime:
         self._require_episode()
         if self.state == EpisodeState.RUNNING:
             self.state = EpisodeState.SAFE_HOLD
-        if self._command_mode == "canonical":
-            if self._command_release is not None:
-                self._command_release()
-            self.command_buffer.pending.clear()
-            self.command_buffer.held = None
+        if self._command_release is not None:
+            self._command_release()
+        self.command_buffer.pending.clear()
+        self.command_buffer.held = None
         return self.info()
 
     def resume(self) -> EpisodeInfo:
@@ -391,31 +340,18 @@ class AsyncEpisodeRuntime:
             stats = buffer.stats().to_dict()
             stats["pending_delivery"] = len(self._pending_stream_packets[stream])
             buffer_metrics[stream] = stats
-        action_stats: ActionBufferStats = self.action_buffer.stats()
         return {
             "episode_id": self.episode_id,
             "state": self.state.value,
             "sim_ts": self.clock.now(),
             "streams": buffer_metrics,
-            "actions_buffer": action_stats.to_dict(),
             "commands": {
-                "mode": self._command_mode,
                 "pending": len(self.command_buffer.pending),
                 "applied_seq": self.command_buffer.applied_seq,
                 "expired": self.command_buffer.expired,
                 "last_applied": self._last_command_applied,
             },
             "runtime": self.metrics_recorder.snapshot(),
-        }
-
-    def action_status(self) -> dict[str, Any]:
-        adapter = {} if self._status_provider is None else self._status_provider()
-        if not isinstance(adapter, Mapping):
-            raise TypeError("status provider must return a mapping")
-        return {
-            "pending_packets": len(self.action_buffer.pending()),
-            "held_packet_seq": None if self.action_buffer.held() is None else self.action_buffer.held().seq,
-            "adapter": dict(adapter),
         }
 
     def result(self) -> dict[str, Any]:
@@ -474,28 +410,11 @@ class AsyncEpisodeRuntime:
                 if overflow_drops:
                     self.metrics_recorder.record_stream_dropped(stream, overflow_drops, reason="overflow")
 
-    def _apply_due_action(self, sim_ts: float) -> None:
-        before = self.action_buffer.stats().expired
-        packet = self.action_scheduler.tick(sim_ts)
-        expired = self.action_buffer.stats().expired - before
-        if expired:
-            self.metrics_recorder.record_action_expired(expired)
-        if packet is None:
-            if self._last_applied_seq is not None:
-                if self._release_handler is not None:
-                    self._release_handler()
-                self._last_applied_seq = None
-            return
-        if packet.seq != self._last_applied_seq:
-            if self._action_handler is not None:
-                self._action_handler(packet)
-            self.metrics_recorder.record_action_applied(packet, sim_ts)
-            self._last_applied_seq = packet.seq
-        elif self._hold_handler is not None:
-            self._hold_handler(packet)
-
     def _apply_due_command(self, sim_ts: float) -> None:
+        expired_before = self.command_buffer.expired
         command, expired_hold = self.command_buffer.tick(sim_ts)
+        if self.command_buffer.expired > expired_before:
+            self.metrics_recorder.record_command_expired(self.command_buffer.expired - expired_before)
         if expired_hold and command is None:
             self.safe_hold()
             return
@@ -503,6 +422,7 @@ class AsyncEpisodeRuntime:
             if self._last_applied_seq != command.command_seq:
                 assert self._command_handler is not None
                 self._command_handler(command)
+                self.metrics_recorder.record_command_applied(command.issued_sim_ts, sim_ts)
                 self._last_applied_seq = command.command_seq
                 self._last_command_applied = {
                     "plan_id": command.plan_id,

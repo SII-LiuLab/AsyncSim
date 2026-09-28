@@ -15,7 +15,6 @@ OPERATIONS = frozenset(
         "poll",
         "get_latest",
         "read_snapshot",
-        "submit_action",
         "submit_command",
         "get_metrics",
         "get_result",

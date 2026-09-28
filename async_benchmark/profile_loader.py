@@ -33,17 +33,8 @@ class ClockProfile:
 
 
 @dataclass(frozen=True, slots=True)
-class ActionProfile:
-    policy: str
-    hold: bool
+class CommandProfile:
     apply_delay_ms: float
-    expires_after_ms: float | None
-
-    def timestamps(self, issued_ts: float) -> tuple[float, float | None]:
-        issued_ts = _non_negative_float(issued_ts, "issued_ts")
-        apply_after = issued_ts + self.apply_delay_ms / 1000.0
-        expires_at = None if self.expires_after_ms is None else apply_after + self.expires_after_ms / 1000.0
-        return apply_after, expires_at
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +60,7 @@ class AsyncProfile:
     name: str
     condition: str
     clock: ClockProfile
-    actions: ActionProfile
+    commands: CommandProfile
     streams: Mapping[str, StreamProfile]
     source: Path | None = None
 
@@ -79,12 +70,12 @@ class AsyncProfile:
             "name": self.name,
             "condition": self.condition,
             "clock": asdict(self.clock),
-            "actions": asdict(self.actions),
+            "commands": asdict(self.commands),
             "streams": {name: asdict(profile) for name, profile in sorted(self.streams.items())},
         }
 
     def create_runtime(self, producers: Mapping[str, Callable[[str, float], Any]]) -> AsyncEpisodeRuntime:
-        """按 profile 构造纯 CPU runtime；调用方继续绑定 physics/action/task adapter。"""
+        """按 profile 构造纯 CPU runtime；调用方绑定 physics/command/task adapter。"""
         if not isinstance(producers, Mapping):
             raise TypeError("producers must be a mapping")
         missing = set(self.streams) - set(producers)
@@ -94,8 +85,7 @@ class AsyncProfile:
         runtime = AsyncEpisodeRuntime(
             clock=self.clock.create(),
             physics_dt=self.clock.physics_dt_s,
-            action_policy=self.actions.policy,
-            command_delay_s=self.actions.apply_delay_ms / 1000.0,
+            command_delay_s=self.commands.apply_delay_ms / 1000.0,
         )
         for stream, stream_profile in self.streams.items():
             runtime.register_stream(
@@ -109,9 +99,9 @@ class AsyncProfile:
         return runtime
 
 
-_ROOT_KEYS = {"schema_version", "name", "condition", "clock", "actions", "streams", "extends"}
+_ROOT_KEYS = {"schema_version", "name", "condition", "clock", "commands", "streams", "extends"}
 _CLOCK_KEYS = {"mode", "speed_factor", "physics_dt_s"}
-_ACTION_KEYS = {"policy", "hold", "apply_delay_ms", "expires_after_ms"}
+_COMMAND_KEYS = {"apply_delay_ms"}
 _STREAM_KEYS = {"rate_hz", "latency_ms", "jitter_ms", "drop_prob", "buffer_size", "overflow"}
 
 
@@ -171,20 +161,10 @@ def _parse_profile(data: Mapping[str, Any], source: Path) -> AsyncProfile:
         physics_dt_s=_positive_float(clock_data["physics_dt_s"], "clock.physics_dt_s"),
     )
 
-    action_data = _mapping(data["actions"], "actions")
-    _exact_keys(action_data, _ACTION_KEYS, "actions")
-    policy = _non_empty(action_data["policy"], "actions.policy")
-    if policy not in {"fifo", "latest_wins"}:
-        raise ProfileValidationError("actions.policy must be fifo or latest_wins")
-    hold = action_data["hold"]
-    if not isinstance(hold, bool):
-        raise ProfileValidationError("actions.hold must be a boolean")
-    expires = action_data["expires_after_ms"]
-    actions = ActionProfile(
-        policy=policy,
-        hold=hold,
-        apply_delay_ms=_non_negative_float(action_data["apply_delay_ms"], "actions.apply_delay_ms"),
-        expires_after_ms=(None if expires is None else _positive_float(expires, "actions.expires_after_ms")),
+    command_data = _mapping(data["commands"], "commands")
+    _exact_keys(command_data, _COMMAND_KEYS, "commands")
+    commands = CommandProfile(
+        apply_delay_ms=_non_negative_float(command_data["apply_delay_ms"], "commands.apply_delay_ms"),
     )
 
     stream_data = _mapping(data["streams"], "streams")
@@ -209,7 +189,7 @@ def _parse_profile(data: Mapping[str, Any], source: Path) -> AsyncProfile:
             buffer_size=_positive_int(values["buffer_size"], f"streams.{name_value}.buffer_size"),
             overflow=overflow,
         )
-    return AsyncProfile(version, name, condition, clock, actions, streams, source)
+    return AsyncProfile(version, name, condition, clock, commands, streams, source)
 
 
 def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:

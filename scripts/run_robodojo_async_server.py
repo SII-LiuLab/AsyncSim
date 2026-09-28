@@ -24,8 +24,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the RoboDojo-backed AsyncSim server")
     parser.add_argument("--task-name", required=True)
     parser.add_argument("--env-cfg", default="arx_x5")
-    parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/zero_delay.yml")
-    parser.add_argument("--controller", choices=("legacy", "manimux"), default="legacy")
+    parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/manimux_zero_delay.yml")
     parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
     parser.add_argument("--num-envs", type=int, default=1)
     parser.add_argument("--device-id", type=int, default=0)
@@ -57,7 +56,7 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
             )
             env = create_async_robodojo_env(config, simulation_app)
             bundle = build_robodojo_runtime(
-                env, profile, seed_transform=layout_seed_batch, controller=args.controller,
+                env, profile, seed_transform=layout_seed_batch,
             )
             return bundle.runtime
         except BaseException:

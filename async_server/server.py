@@ -10,7 +10,7 @@ import math
 import signal
 from typing import Any
 
-from async_runtime.packet import ActionPacket, PacketValidationError
+from async_runtime.packet import PacketValidationError
 from async_runtime.canonical_command import CanonicalCommand
 from async_server.protocol import ProtocolError, Request, Response
 from async_server.runtime import EpisodeMismatchError, SimulatorLoop, SimulatorLoopError
@@ -144,22 +144,6 @@ class AsyncSimServer:
                     f"command episode {command.episode_id!r} does not match session episode {episode_id!r}"
                 )
             return self.simulator.call("submit_command", expected_episode=episode_id, command=command)
-        if request.op == "submit_action":
-            episode_id = session.require_episode()
-            raw_packet = payload.get("packet")
-            if not isinstance(raw_packet, Mapping):
-                raise ProtocolError("submit_action payload must contain a packet mapping")
-            packet = ActionPacket.from_dict(raw_packet)
-            if packet.episode_id != episode_id:
-                raise EpisodeMismatchError(
-                    f"action episode {packet.episode_id!r} does not match session episode {episode_id!r}"
-                )
-            return self.simulator.call(
-                "submit_action",
-                expected_episode=episode_id,
-                packet=packet,
-                request_id=request.request_id,
-            )
         if request.op == "get_metrics":
             return self.simulator.call("get_metrics", expected_episode=session.require_episode())
         if request.op == "get_result":

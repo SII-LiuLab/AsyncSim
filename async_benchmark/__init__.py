@@ -1,8 +1,7 @@
 """固定条件运行、保存和汇总 AsyncSim benchmark。"""
 
-from async_benchmark.executor import ManiMuxBenchmarkExecutor
 from async_benchmark.profile_loader import (
-    ActionProfile,
+    CommandProfile,
     AsyncProfile,
     ClockProfile,
     ProfileValidationError,
@@ -30,7 +29,7 @@ from async_benchmark.summarize import discover_runs, summarize_runs, write_summa
 from async_benchmark.sync_import import RoboDojoResultExecutor
 
 __all__ = [
-    "ActionProfile",
+    "CommandProfile",
     "AsyncProfile",
     "BenchmarkArtifacts",
     "BenchmarkCondition",
@@ -41,7 +40,6 @@ __all__ = [
     "ClockProfile",
     "EpisodeOutcome",
     "EpisodeResult",
-    "ManiMuxBenchmarkExecutor",
     "ProfileValidationError",
     "ReplayEvent",
     "ReplayTrace",

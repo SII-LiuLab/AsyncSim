@@ -3,11 +3,11 @@ from __future__ import annotations
 import time
 import unittest
 
-from async_runtime.action_buffer import ActionBuffer, StaleActionError
+from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.clock import DeterministicClock, RealtimeClock
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
 from async_runtime.latency import LatencyModel
-from async_runtime.packet import ActionPacket, DuplicateSequenceError, PacketValidationError, StreamPacket
+from async_runtime.packet import DuplicateSequenceError, PacketValidationError, StreamPacket
 from async_runtime.protocol import ProtocolError, Request, Response
 from async_runtime.scheduler import StreamScheduler
 from async_runtime.stream_buffer import BufferOverflowError, StreamBuffer
@@ -29,23 +29,8 @@ def stream_packet(
     )
 
 
-def action_packet(
-    seq: int,
-    issued_ts: float = 0.0,
-    apply_after: float | None = None,
-    expires_at: float | None = None,
-    hold: bool = True,
-    episode_id: str = "episode-1",
-) -> ActionPacket:
-    return ActionPacket(
-        episode_id=episode_id,
-        seq=seq,
-        issued_ts=issued_ts,
-        apply_after=issued_ts if apply_after is None else apply_after,
-        expires_at=expires_at,
-        action={"position": [seq]},
-        hold=hold,
-    )
+def command(seq: int, *, episode_id: str = "episode-1", expires: float = 0.05) -> CanonicalCommand:
+    return CanonicalCommand(episode_id, seq, 0.0, 0.0, expires, "test", "joint_position", {"arm": (float(seq),)})
 
 
 class ClockTests(unittest.TestCase):
@@ -77,7 +62,7 @@ class PacketTests(unittest.TestCase):
         with self.assertRaises(PacketValidationError):
             stream_packet(1, 2.0, 1.0)
         with self.assertRaises(PacketValidationError):
-            action_packet(1, issued_ts=2.0, apply_after=1.0)
+            CanonicalCommand("episode-1", 1, 2.0, 1.0, 3.0, "test", "joint_position", {"arm": (1.0,)})
 
 
 class StreamBufferTests(unittest.TestCase):
@@ -119,30 +104,6 @@ class StreamBufferTests(unittest.TestCase):
         buffer.reset()
         self.assertTrue(buffer.push(stream_packet(1, 0.1, stream="proprio")))
         self.assertEqual(buffer.available(0.2, after_seq=-1)[0].seq, 1)
-
-
-class ActionBufferTests(unittest.TestCase):
-    def test_latest_wins_and_hold(self) -> None:
-        buffer = ActionBuffer(policy="latest_wins")
-        buffer.submit(action_packet(1, apply_after=0.0))
-        buffer.submit(action_packet(2, apply_after=0.0))
-        self.assertEqual(buffer.consume(0.0).seq, 2)
-        self.assertEqual(buffer.consume(0.1).seq, 2)
-
-    def test_fifo_preserves_ready_order(self) -> None:
-        buffer = ActionBuffer(policy="fifo")
-        buffer.submit(action_packet(1, apply_after=0.0))
-        buffer.submit(action_packet(2, apply_after=0.0))
-        self.assertEqual(buffer.consume(0.0).seq, 1)
-        self.assertEqual(buffer.consume(0.0).seq, 2)
-
-    def test_expire_and_reject_stale_sequence(self) -> None:
-        buffer = ActionBuffer()
-        buffer.submit(action_packet(3, apply_after=0.0, expires_at=0.5))
-        self.assertIsNone(buffer.consume(0.5))
-        with self.assertRaises(StaleActionError):
-            buffer.submit(action_packet(2))
-        self.assertEqual(buffer.stats().expired, 1)
 
 
 class LatencyAndSchedulerTests(unittest.TestCase):
@@ -192,7 +153,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(exposed["result"], result)
         self.assertIsNot(exposed["result"], result)
 
-    def test_runtime_reset_tick_and_action_application(self) -> None:
+    def test_runtime_reset_tick_and_command_application(self) -> None:
         runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.004)
         runtime.register_stream(
             "proprio",
@@ -201,12 +162,13 @@ class RuntimeTests(unittest.TestCase):
             latency=LatencyModel(seed=3),
         )
         applied: list[int] = []
-        runtime.set_action_handlers(apply=lambda packet: applied.append(packet.seq))
+        runtime.set_command_handlers({"arm": 1}, lambda item: applied.append(item.command_seq))
         info = runtime.reset(seed=4, episode_id="episode-test")
         self.assertEqual(info.state, EpisodeState.READY.value)
         runtime.start()
-        ack = runtime.submit_action(action_packet(1, apply_after=0.008, episode_id="episode-test"))
-        self.assertTrue(ack.accepted)
+        command_packet = CanonicalCommand("episode-test", 1, 0.0, 0.008, 0.05, "test", "joint_position", {"arm": (1.0,)})
+        ack = runtime.submit_command(command_packet)
+        self.assertTrue(ack["accepted"])
         runtime.tick()
         self.assertEqual(applied, [])
         runtime.tick()
@@ -214,7 +176,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.get_latest("proprio").seq, 2)
         self.assertEqual(runtime.metrics()["state"], EpisodeState.RUNNING.value)
 
-    def test_runtime_reset_clears_stream_and_action_state(self) -> None:
+    def test_runtime_reset_clears_stream_and_command_state(self) -> None:
         runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.1)
         runtime.register_stream("proprio", 10.0, lambda _stream, ts: ts)
         runtime.reset(seed=1)
@@ -223,7 +185,7 @@ class RuntimeTests(unittest.TestCase):
         runtime.reset(seed=2)
         self.assertNotEqual(runtime.episode_id, first_episode)
         self.assertIsNone(runtime.get_latest("proprio"))
-        self.assertEqual(runtime.action_buffer.pending(), ())
+        self.assertEqual(runtime.command_buffer.pending, [])
         self.assertEqual(runtime.metrics()["runtime"]["ticks"], 0)
 
     def test_runtime_keeps_future_packets_outside_visible_capacity(self) -> None:
@@ -262,13 +224,14 @@ class RuntimeTests(unittest.TestCase):
 
         self.assertEqual(runtime.metrics()["streams"]["camera"]["pending_delivery"], 0)
 
-    def test_runtime_expired_action_is_recorded(self) -> None:
+    def test_runtime_expired_command_is_recorded(self) -> None:
         runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.1)
+        runtime.set_command_handlers({"arm": 1}, lambda _command: None)
         runtime.reset(episode_id="episode-1")
         runtime.start()
-        runtime.submit_action(action_packet(1, apply_after=0.0, expires_at=0.05))
+        runtime.submit_command(command(1))
         runtime.tick(0.1)
-        self.assertEqual(runtime.metrics()["runtime"]["actions"]["expired"], 1)
+        self.assertEqual(runtime.metrics()["runtime"]["commands"]["expired"], 1)
 
     def test_runtime_drop_creates_sequence_gap(self) -> None:
         class DropFirstLatency(LatencyModel):

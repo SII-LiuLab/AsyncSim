@@ -67,17 +67,21 @@ class ReplayTrace:
             ReplayEvent(packet.available_ts, "packet_available", packet.episode_id, packet.seq, packet.to_dict())
             for packet in self.packets
         ]
-        for action in self.audit.get("actions", []):
-            if not isinstance(action, Mapping):
+        for ack in self.audit.get("actions", []):
+            if not isinstance(ack, Mapping) or "command_seq" not in ack:
                 continue
-            accepted = bool(action.get("accepted"))
+            accepted = bool(ack.get("accepted"))
+            timestamp = ack.get("apply_after_sim_ts" if accepted else "issued_sim_ts")
+            # ManiMux command ack has no simulation timestamp by default.
+            if timestamp is None:
+                continue
             events.append(
                 ReplayEvent(
-                    float(action["apply_after"] if accepted else action["issued_ts"]),
-                    "action_apply_after" if accepted else "action_rejected",
-                    str(action["episode_id"]),
-                    int(action["seq"]),
-                    dict(action),
+                    float(timestamp),
+                    "command_apply_after" if accepted else "command_rejected",
+                    str(ack.get("episode_id", self.episode_id)),
+                    int(ack["command_seq"]),
+                    dict(ack),
                 )
             )
         return tuple(sorted(events, key=lambda event: (event.sim_ts, event.kind, event.seq)))

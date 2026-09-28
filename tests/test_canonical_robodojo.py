@@ -12,7 +12,6 @@ from async_runtime.adapters import ActionAdapter, CanonicalJointMapper
 from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.clock import DeterministicClock
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
-from async_runtime.packet import ActionPacket
 from tests.test_robodojo_adapters import FakeControlEnv, FakeMetaControl, FakeRewardManager
 
 
@@ -83,8 +82,7 @@ class CanonicalRoboDojoTests(unittest.TestCase):
         runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
         adapter.bind(runtime)
         runtime.reset(episode_id="episode-1")
-        legacy = ActionPacket("episode-1", 1, 0.0, 0.0, {"target": [0.0]})
-        self.assertEqual(runtime.submit_action(legacy).reason, "controller_mode_mismatch")
+        self.assertFalse(hasattr(runtime, "submit_action"))
         self.assertEqual(runtime.submit_command(make_command(1))["reason"], "accepted")
         runtime.tick()
         runtime.tick()
@@ -150,7 +148,7 @@ class CanonicalRoboDojoTests(unittest.TestCase):
         env.obs_manager = Observations()
         source = Path(__file__).resolve().parents[1] / "async_config/profiles/manimux_zero_delay.yml"
         bundle = build_robodojo_runtime(
-            env, load_profile(source), controller="manimux", meta_control_factory=FakeMetaControl,
+            env, load_profile(source), meta_control_factory=FakeMetaControl,
         )
         runtime = bundle.runtime
         runtime.reset(episode_id="episode-1")

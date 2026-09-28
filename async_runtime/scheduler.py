@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from async_runtime.action_buffer import ActionBuffer
-from async_runtime.packet import ActionPacket
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,33 +64,9 @@ class StreamScheduler:
         if not math.isfinite(value):
             raise ValueError(f"{name} must be finite")
         return value
-
     @classmethod
     def _positive(cls, value: float, name: str) -> float:
         value = cls._finite(value, name)
         if value <= 0.0:
             raise ValueError(f"{name} must be greater than zero")
         return value
-
-
-class ActionScheduler:
-    """应用来自 :class:`ActionBuffer` 的带时间戳动作。"""
-
-    def __init__(self, action_buffer: ActionBuffer):
-        self.action_buffer = action_buffer
-        self._ticks = 0
-
-    def submit(self, packet: ActionPacket) -> bool:
-        return self.action_buffer.submit(packet)
-
-    def tick(self, sim_ts: float) -> ActionPacket | None:
-        self._ticks += 1
-        return self.action_buffer.consume(sim_ts)
-
-    def reset(self, episode_id: str | None = None) -> None:
-        self.action_buffer.reset(episode_id=episode_id)
-        self._ticks = 0
-
-    @property
-    def ticks(self) -> int:
-        return self._ticks

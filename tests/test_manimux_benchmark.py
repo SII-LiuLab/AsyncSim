@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "manimux"))
 
 from async_benchmark.manimux_runtime_executor import AsyncSimRuntimeBenchmarkExecutor
-from async_benchmark.profile_loader import ActionProfile, AsyncProfile, ClockProfile, StreamProfile, dump_profile
+from async_benchmark.profile_loader import CommandProfile, AsyncProfile, ClockProfile, StreamProfile, dump_profile
 from async_benchmark.runner import BenchmarkCondition, BenchmarkPlan, BenchmarkRunner
 from async_benchmark.result_schema import load_json
 from scripts.run_async_benchmark import _parser, _run
@@ -71,7 +71,7 @@ class UnfinishedRuntime(FinishedRuntime):
 def profile():
     stream = StreamProfile(50, 0, 0, 0, 16, "drop_old")
     return AsyncProfile(1, "manimux_test", "async_zero_delay", ClockProfile("deterministic", 1, 0.01),
-                        ActionProfile("latest_wins", True, 0, None),
+                        CommandProfile(0),
                         {"proprio.joint_state": stream, "camera.head.rgb": stream})
 
 
@@ -170,17 +170,13 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
                 await BenchmarkRunner(executor, directory).run(plan)
             self.assertFalse(list(Path(directory).rglob("_result.json")))
 
-    async def test_entry_defaults_to_manimux_and_requires_experiment(self):
-        options = _parser().parse_args([
-            "--task", "task", "--policy", "policy", "--checkpoint", "checkpoint",
-            "--profile", str(ROOT / "async_config/profiles/zero_delay.yml"), "--seeds", "1",
-        ])
-        self.assertEqual(options.controller, "manimux")
-        with self.assertRaisesRegex(ValueError, "--experiment is required"):
-            await _run(options)
-        options.controller = "legacy"
-        with self.assertRaisesRegex(ValueError, "--policy-url is required"):
-            await _run(options)
+    async def test_entry_requires_experiment_and_rejects_legacy_option(self):
+        args = ["--task", "task", "--policy", "policy", "--checkpoint", "checkpoint",
+                "--profile", str(ROOT / "async_config/profiles/zero_delay.yml"), "--seeds", "1"]
+        with self.assertRaises(SystemExit):
+            _parser().parse_args(args)
+        with self.assertRaises(SystemExit):
+            _parser().parse_args(args + ["--controller", "legacy"])
 
     async def test_entry_selects_runtime_and_writes_merged_manifest(self):
         experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
