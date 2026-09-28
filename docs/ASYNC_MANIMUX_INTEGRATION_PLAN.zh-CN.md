@@ -550,6 +550,10 @@ AsyncSim 原有 `_result.json`、`_async_metrics.json`、`_audit.json` 和 packe
 均为合成值；独立 runtime 此时只接受注入的 `ActionChunk` 序列，不代表
 已有真实策略服务接入。真实 policy worker 与主入口选择属于阶段 3 和阶段 6。
 
+阶段 3 增加独立的 `run_policy()` 路径，并提供 XPolicyLab joint 配置模板；
+模板仍为合成布局，模型 checkpoint、相机 key、真实 RoboDojo state/control
+映射尚需阶段 4 核实，不能以模板通过 loader 推断真实模型推理已验证。
+
 ### 阶段 3：接入 ManiMux policy pipeline
 
 交付内容：
