@@ -108,6 +108,11 @@ class CanonicalRoboDojoTests(unittest.TestCase):
         profile = load_profile(source)
         self.assertIn("proprio.canonical_joint_state", profile.streams)
         self.assertIn("camera.cam_head.rgb", profile.streams)
+        fixed = load_profile(source.with_name("manimux_fixed_delay.yml"))
+        runtime = fixed.create_runtime({name: lambda _stream, ts: ts for name in fixed.streams})
+        self.assertAlmostEqual(runtime.command_delay_s, 0.02)
+        self.assertAlmostEqual(fixed.streams["proprio.canonical_joint_state"].latency_ms, 3.0)
+        self.assertAlmostEqual(fixed.streams["camera.cam_head.rgb"].latency_ms, 80.0)
 
     def test_factory_reset_physics_reward_and_result(self) -> None:
         env = make_env()

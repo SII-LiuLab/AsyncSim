@@ -110,6 +110,23 @@ class CanonicalRuntimeTests(unittest.TestCase):
         self.assertEqual(released, [True])
         self.assertIsNone(runtime.command_buffer.held)
 
+    def test_profile_command_delay_applies_single_target_without_chunk_stitching(self) -> None:
+        applied = []
+        runtime = AsyncEpisodeRuntime(
+            clock=DeterministicClock(), physics_dt=0.01, command_delay_s=0.02,
+        )
+        runtime.set_command_handlers({"left_arm": 2, "right_arm": 2}, lambda item: applied.append(item.command_seq))
+        runtime.reset(episode_id="e")
+        item = command("e", 1, apply_after_sim_ts=0.01, expires_at_sim_ts=0.08)
+        self.assertEqual(runtime.submit_command(item)["reason"], "accepted")
+        self.assertEqual(runtime.submit_command(item)["reason"], "duplicate")
+        runtime.tick()
+        runtime.tick()
+        self.assertEqual(applied, [])
+        runtime.tick()
+        self.assertEqual(applied, [1])
+        self.assertEqual(runtime.submit_command(command("e", 2, expires_at_sim_ts=0.035))["reason"], "expired")
+
 
 class CanonicalTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_round_trip_and_session_guards(self) -> None:

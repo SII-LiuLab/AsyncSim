@@ -95,6 +95,7 @@ class AsyncProfile:
             clock=self.clock.create(),
             physics_dt=self.clock.physics_dt_s,
             action_policy=self.actions.policy,
+            command_delay_s=self.actions.apply_delay_ms / 1000.0,
         )
         for stream, stream_profile in self.streams.items():
             runtime.register_stream(

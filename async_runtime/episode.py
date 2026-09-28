@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from enum import StrEnum
 import itertools
 import math
+from dataclasses import replace
 from typing import Any
 
 from async_runtime.action_buffer import ActionBuffer, ActionBufferStats
@@ -53,11 +54,15 @@ class AsyncEpisodeRuntime:
         clock: SimClock | None = None,
         physics_dt: float = 0.004,
         action_policy: str = "latest_wins",
+        command_delay_s: float = 0.0,
     ):
         if not math.isfinite(physics_dt) or physics_dt <= 0.0:
             raise ValueError("physics_dt must be greater than zero")
         self.clock = clock or DeterministicClock()
         self.physics_dt = float(physics_dt)
+        if not math.isfinite(command_delay_s) or command_delay_s < 0.0:
+            raise ValueError("command_delay_s must be finite and non-negative")
+        self.command_delay_s = float(command_delay_s)
         self.stream_scheduler = StreamScheduler()
         self.action_buffer = ActionBuffer(policy=action_policy)
         self.action_scheduler = ActionScheduler(self.action_buffer)
@@ -288,7 +293,13 @@ class AsyncEpisodeRuntime:
         ):
             reason = "group_mismatch"
         else:
-            reason = self.command_buffer.submit(command, self.clock.now())
+            apply_after = command.apply_after_sim_ts + self.command_delay_s
+            reason = (
+                "expired" if apply_after >= command.expires_at_sim_ts
+                else self.command_buffer.submit(
+                    replace(command, apply_after_sim_ts=apply_after), self.clock.now(),
+                )
+            )
             if reason == "accepted":
                 self._command_mode = "canonical"
         return {
