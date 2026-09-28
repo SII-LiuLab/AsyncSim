@@ -47,6 +47,16 @@ def make_command(seq: int, *, expires: float = 0.035) -> CanonicalCommand:
 
 
 class CanonicalRoboDojoTests(unittest.TestCase):
+    def test_mapper_accepts_preinitialized_x5_joint_names(self) -> None:
+        env = make_env()
+        for robot in env.robot_manager.robot_list:
+            robot.arm_joints_name = [f"joint{i}" for i in range(1, 7)]
+            robot.gripper_joints_name = ["joint7", "joint8"]
+            del robot.arm_joint_indices
+            del robot.gripper_joint_indices
+        mapper = CanonicalJointMapper(env.robot_manager)
+        self.assertEqual(mapper.group_dims, {"left_arm": 7, "right_arm": 7})
+
     def test_measured_group_layout_and_direct_command(self) -> None:
         env = make_env()
         mapper = CanonicalJointMapper(env.robot_manager)

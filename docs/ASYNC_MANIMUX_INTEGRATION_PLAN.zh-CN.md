@@ -562,19 +562,27 @@ gripper joints；canonical 每臂为 6 个弧度关节位置加 1 个归一化 `
 原有 `proprio.joint_state` 与 legacy 控制保持原样。真实 Isaac rollout
 及匹配 checkpoint 仍需具备仿真运行环境时验证。
 
-2026-09-28 本机尝试 `insert_key` 无头 Isaac/AsyncSim 启动，环境构造在
-`RoboDojo/Assets/Robots/x5/curobo.yml` 抛出 `FileNotFoundError`，
-因此未进入 WebSocket ready，更未执行真实 zero-delay rollout。
-阶段 4 现有验证限于 CPU fake RoboDojo 工厂级闭环；缺失资产恢复后还需
-重新检查 state/group 维度、夹爪量程、物理控制与任务结果。
+2026-09-28 本机首次尝试 `insert_key` 无头 Isaac/AsyncSim 启动时，环境构造在
+`RoboDojo/Assets/Robots/x5/curobo.yml` 抛出 `FileNotFoundError`。
+随后该文件作为本地未跟踪资产出现；重试发现 mapper 在 RoboDojo 初始化
+joint indices 之前读取它们，已改用 X5 配置中的关节名建立布局。
+再次启动后，真实 `insert_key` 服务达到 WebSocket ready；reset 后两臂
+canonical state 均为 7 维，三个相机流有帧。实测姿态保位命令的 ack 为
+`accepted`，`applied_seq=1`，zero-delay 下的 issued-to-applied 为约 8 ms。
+注入的保位 fake worker 通过独立 ManiMux runtime 跑了 10 个控制步，
+1 个 plan 被接受、0 个被拒、10 条 canonical command 应用；任务仍处于
+`running`。这验证了实际仿真的短程控制链路，不是任务完成的 rollout。
+该本地资产不在 RoboDojo gitlink 中，换环境仍需确认资源可用。
 
 阶段 5 已实现并离线验证：fixed-delay profile 的 canonical command 延迟、
 ManiMux 原有 smooth executor、ACT temporal ensemble，以及 RTC、PAINT、DVAC
 的策略请求和 canonical timeline 路径。RTC/PAINT/DVAC 只用声明相应 sampling
 capability 的 fake worker 验证，尚未接真实模型采样钩子。AAC 依赖实体机器人
 配置；process/independent decoding 需要额外解码进程生命周期，均明确拒绝，
-不能仅通过修改实验算法字段启用。固定延迟下的真实 RoboDojo rollout 也因
-上述资产缺失尚未验证，阶段 5 尚未全部完成。
+不能仅通过修改实验算法字段启用。真实 `insert_key` 使用 fixed-delay profile
+启动后，实测姿态保位命令被接受并应用，issued-to-applied 为约 20 ms，
+`expired=0`。尚无固定延迟下匹配 checkpoint 的完整模型 rollout，
+阶段 5 尚未全部完成。
 
 ### 阶段 3：接入 ManiMux policy pipeline
 
@@ -632,7 +640,8 @@ last_applied 等指标，并继续生成不含图像 payload 的 packet index。
 控制步数上限前未终止时明确报错，不将未完成 rollout 写成成功结果。
 
 阶段 6 已用 fake policy + fake AsyncSim 的真实 WebSocket/msgpack 通路验证，
-但没有匹配 checkpoint、服务端 profile 身份握手或真实 RoboDojo 结果对比。
+也用真实 `insert_key` Isaac 环境做了短程保位控制探针；但没有匹配 checkpoint、
+服务端 profile 身份握手或真实 RoboDojo 结果对比。
 在这些约束解除前，不满足第 10 节的完成定义。`websockets` 同步客户端已
 改用上下文管理连接，离线传输回归不再发出 connect() 弃用警告。
 

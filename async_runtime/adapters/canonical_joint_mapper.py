@@ -23,15 +23,22 @@ class CanonicalJointMapper:
         self.robots = {robot.arm_name: robot for robot in robots}
         if len(self.robots) != len(robots):
             raise ValueError("target arm group names must be unique")
+        self.group_dims = {}
         for robot in robots:
             low, high = robot.gripper_scale
+            arm_joints = getattr(robot, "arm_joint_indices", None)
+            gripper_joints = getattr(robot, "gripper_joint_indices", None)
+            if arm_joints is None:
+                arm_joints = getattr(robot, "arm_joints_name", ())
+            if gripper_joints is None:
+                gripper_joints = getattr(robot, "gripper_joints_name", ())
             if (
-                robot.ee_type != "gripper" or len(robot.gripper_joint_indices) != 2
+                robot.ee_type != "gripper" or len(arm_joints) == 0 or len(gripper_joints) != 2
                 or not math.isfinite(low) or not math.isfinite(high) or high <= low
                 or robot.gripper_move["sign"] not in (1, -1)
             ):
                 raise ValueError("canonical mapping requires a scalar mimic gripper")
-        self.group_dims = {name: len(robot.arm_joint_indices) + 1 for name, robot in self.robots.items()}
+            self.group_dims[robot.arm_name] = len(arm_joints) + 1
 
     def state_payload(self, observations: Mapping[int, Mapping[str, Any]]) -> dict[int, dict[str, list[float]]]:
         result: dict[int, dict[str, list[float]]] = {}
