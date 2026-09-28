@@ -2,7 +2,7 @@ extends: ../default.yml
 name: jitter_drop
 condition: async_jitter_drop
 streams:
-  proprio:
+  proprio.canonical_joint_state:
     latency_ms: 3.0
     jitter_ms: 1.0
   camera.cam_head.rgb:

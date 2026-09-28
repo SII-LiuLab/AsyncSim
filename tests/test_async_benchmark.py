@@ -35,9 +35,9 @@ class ProfileLoaderTests(unittest.TestCase):
         jitter = load_profile(ROOT / "async_config/profiles/jitter_drop.yml")
 
         self.assertEqual(zero.clock.mode, "deterministic")
-        self.assertEqual(zero.streams["proprio"].rate_hz, 250.0)
+        self.assertEqual(zero.streams["proprio.canonical_joint_state"].rate_hz, 250.0)
         self.assertEqual(delayed.streams["camera.cam_head.rgb"].latency_ms, 80.0)
-        self.assertEqual(delayed.streams["proprio"].latency_ms, 3.0)
+        self.assertEqual(delayed.streams["proprio.canonical_joint_state"].latency_ms, 3.0)
         self.assertEqual(jitter.streams["camera.cam_left_wrist.rgb"].jitter_ms, 30.0)
         self.assertEqual(jitter.commands.apply_delay_ms, 20.0)
 
@@ -45,7 +45,7 @@ class ProfileLoaderTests(unittest.TestCase):
         runtime = delayed.create_runtime(producers)
         self.assertEqual(runtime.physics_dt, 0.004)
         self.assertAlmostEqual(runtime.command_delay_s, 0.02)
-        self.assertEqual(runtime.stream_scheduler.registrations()["proprio"], 250.0)
+        self.assertEqual(runtime.stream_scheduler.registrations()["proprio.canonical_joint_state"], 250.0)
         self.assertEqual(runtime._latency_models["camera.cam_head.rgb"].latency_s, 0.08)
 
     def test_profile_rejects_unknown_fields_and_extends_cycles(self) -> None:

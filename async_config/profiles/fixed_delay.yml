@@ -2,7 +2,7 @@ extends: ../default.yml
 name: fixed_delay
 condition: async_fixed_delay
 streams:
-  proprio:
+  proprio.canonical_joint_state:
     latency_ms: 3.0
   camera.cam_head.rgb:
     latency_ms: 80.0

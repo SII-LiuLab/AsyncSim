@@ -35,15 +35,14 @@ PhysicsHandler = Callable[[float, float], None]
 ResetHandler = Callable[[], None]
 ResultProvider = Callable[[], Mapping[str, Any]]
 CloseHandler = Callable[[], None]
-StatusProvider = Callable[[], Mapping[str, Any]]
 CommandHandler = Callable[[CanonicalCommand], None]
 
 
 class AsyncEpisodeRuntime:
-        """在不导入仿真器代码的情况下驱动带时间戳的数据流和命令。
+    """在不导入仿真器代码的情况下驱动带时间戳的数据流和命令。
 
-        适配器为每条数据流注册生产器，并注册 canonical command 处理器。``tick`` 负责推进
-        时钟、应用命令、采集到期的传感器事件并记录指标。因此可以围绕该类接入
+    适配器为每条数据流注册生产器，并注册 canonical command 处理器。``tick`` 负责推进
+    时钟、应用命令、采集到期的传感器事件并记录指标。因此可以围绕该类接入
     Isaac Sim，而无需改变数据包或调度语义。
     """
 
