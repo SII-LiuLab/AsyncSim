@@ -310,7 +310,8 @@ manimux/manimux/embodiments/asyncsim/
   config.py       # AsyncSim 配置解析与契约校验
 ```
 
-`AsyncSimRobot` 至少实现：
+`RobotBase` 当前负责真实 arm/controller/kinematics 装配，不适合让仿真代理直接继承。
+`AsyncSimRobot` 在独立 runtime 中提供兼容的结构接口，至少实现：
 
 ```python
 connect()
@@ -544,6 +545,10 @@ AsyncSim 原有 `_result.json`、`_async_metrics.json`、`_audit.json` 和 packe
 - AsyncSim controller 配置；
 - fake AsyncSim backend 测试；
 - 使用 fake policy 验证 command timeline。
+
+阶段 2 的 `fake_joint.yaml` 是离线合同示例，`state_keys` 与 `group_dims`
+均为合成值；独立 runtime 此时只接受注入的 `ActionChunk` 序列，不代表
+已有真实策略服务接入。真实 policy worker 与主入口选择属于阶段 3 和阶段 6。
 
 ### 阶段 3：接入 ManiMux policy pipeline
 
