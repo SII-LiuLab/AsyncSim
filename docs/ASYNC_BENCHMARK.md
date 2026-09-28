@@ -140,6 +140,11 @@ PYTHONPATH=manimux /home/jw/miniconda3/envs/RoboDojo/bin/python scripts/run_asyn
 有注入延迟时，`apply_after_sim_ts` 是发送值，不是实际应用时刻。只在
 `_result.json` 完整写出且 episode 终止后统计任务成功率。
 
+运行 `python scripts/verify_async_overlap.py <run-dir>/_audit.json` 可机械检查
+上述重叠与替换证据；没有旧计划在推理窗口中的 command ack 或没有新计划
+的 command ack 时返回非零状态。该检查证明命令提交顺序，不证明物理应用
+时刻或任务成功。
+
 ## Profile 与时间语义
 
 可直接使用三组配置：
