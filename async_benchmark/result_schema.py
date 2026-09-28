@@ -218,7 +218,7 @@ def build_async_metrics(
     runtime_actions = _optional_mapping(runtime.get("actions"))
     action_buffer = _optional_mapping(raw.get("actions_buffer"))
     action_events = [item for item in audit_data.get("actions", []) if isinstance(item, Mapping)]
-    return {
+    metrics = {
         "schema_version": SCHEMA_VERSION,
         "episode_id": raw.get("episode_id") or audit_data.get("episode_id"),
         "state": raw.get("state"),
@@ -235,6 +235,9 @@ def build_async_metrics(
             "audit_rejected": sum(not bool(item.get("accepted")) for item in action_events),
         },
     }
+    if isinstance(raw.get("commands"), Mapping):
+        metrics["commands"] = _json_value(raw["commands"])
+    return metrics
 
 
 def load_json(path: str | Path) -> dict[str, Any]:

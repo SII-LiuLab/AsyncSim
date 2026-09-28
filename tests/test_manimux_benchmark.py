@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "manimux"))
+
+from async_benchmark.manimux_runtime_executor import AsyncSimRuntimeBenchmarkExecutor
+from async_benchmark.profile_loader import ActionProfile, AsyncProfile, ClockProfile, StreamProfile, dump_profile
+from async_benchmark.runner import BenchmarkCondition, BenchmarkPlan, BenchmarkRunner
+from async_benchmark.result_schema import load_json
+from scripts.run_async_benchmark import _parser, _run
+from async_runtime.clock import DeterministicClock
+from async_runtime.episode import AsyncEpisodeRuntime
+from async_server.runtime import SimulatorLoop
+from async_server.server import AsyncSimServer
+from async_server.transport import WebSocketTransport
+
+
+class FinishedRuntime:
+    def __init__(self, config, *, client):
+        self.config = config
+        self.client = client
+
+    def run_policy(self, *, seed, max_steps, timeout_s):
+        assert (seed, max_steps, timeout_s) == (4, 3, 2.0)
+        return {
+            "session_id": "manimux-fake", "episode_id": "episode-fake",
+            "accepted_plans": 1, "rejected_plans": 0, "rejection_reasons": [],
+            "backend_metadata": {"server": "fake"},
+            "inference_time_s": 0.04, "wall_elapsed_s": 0.5,
+            "asyncsim_result": {
+                "episode_id": "episode-fake", "state": "succeeded", "sim_ts": 0.4,
+                "result": {"success_rate": 1.0, "score": 0.9, "action_count": 2},
+            },
+            "asyncsim_metrics": {
+                "episode_id": "episode-fake", "sim_ts": 0.4,
+                "commands": {"applied_seq": 2, "last_applied": {"command_seq": 2, "plan_id": "p1"}},
+                "runtime": {"ticks": 100},
+            },
+            "audit": {
+                "episode_id": "episode-fake", "snapshots": [],
+                "actions": [{"accepted": True, "command_seq": 2, "plan_id": "p1"}],
+                "manimux_events": [
+                    {"kind": "plan_committed", "request_seq": 1, "plan_id": "p1"},
+                    {"kind": "command_ack", "command_seq": 2, "plan_id": "p1"},
+                ],
+            },
+            "packets": [{
+                "episode_id": "episode-fake", "stream": "camera.head.rgb", "seq": 1,
+                "capture_ts": 0.1, "available_ts": 0.1, "payload": None,
+            }],
+        }
+
+
+class UnfinishedRuntime(FinishedRuntime):
+    def run_policy(self, *, seed, max_steps, timeout_s):
+        run = super().run_policy(seed=seed, max_steps=max_steps, timeout_s=timeout_s)
+        run["asyncsim_result"]["state"] = "running"
+        return run
+
+
+def profile():
+    stream = StreamProfile(50, 0, 0, 0, 16, "drop_old")
+    return AsyncProfile(1, "manimux_test", "async_zero_delay", ClockProfile("deterministic", 1, 0.01),
+                        ActionProfile("latest_wins", True, 0, None),
+                        {"proprio.joint_state": stream, "camera.head.rgb": stream})
+
+
+class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manimux_worker_through_real_asyncsim_transport(self):
+        def factory():
+            runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
+            runtime.register_stream("proprio.joint_state", 100, lambda _name, _ts: {
+                0: {"left_joints": [0.0, 0.0], "right_joints": [0.0, 0.0]},
+            })
+            runtime.register_stream("camera.head.rgb", 50, lambda _name, _ts: {
+                0: np.zeros((2, 2, 3), dtype=np.uint8),
+            })
+            runtime.set_command_handlers(
+                {"left_arm": 2, "right_arm": 2},
+                lambda command: runtime.mark_done(True) if command.plan_id != "hold" else None,
+            )
+            runtime.set_result_provider(lambda: {
+                "success_rate": 1.0 if runtime.state.value == "succeeded" else 0.0,
+                "score": 1.0 if runtime.state.value == "succeeded" else 0.0,
+                "action_count": max(0, runtime.command_buffer.applied_seq),
+            })
+            return runtime
+
+        simulator = SimulatorLoop(factory, tick_interval_s=0.01)
+        simulator.start()
+        transport = WebSocketTransport(AsyncSimServer(simulator), port=0)
+        await transport.start()
+        try:
+            experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
+            with tempfile.TemporaryDirectory() as directory:
+                executor = AsyncSimRuntimeBenchmarkExecutor(
+                    experiment, endpoint=transport.uri, timeout_s=5, max_actions=100,
+                    request_timeout_s=2,
+                )
+                plan = BenchmarkPlan(
+                    "fake AsyncSim joint policy", (2,), "fake", "fake-checkpoint",
+                    (BenchmarkCondition.asynchronous(profile()),),
+                )
+                (written,) = await BenchmarkRunner(executor, directory).run(plan)
+                audit = load_json(written / "_audit.json")
+                self.assertEqual(load_json(written / "_result.json")["termination_reason"], "succeeded")
+                self.assertTrue(any(e["kind"] == "plan_committed" for e in audit["manimux_events"]))
+                self.assertGreater(load_json(written / "_async_metrics.json")["commands"]["applied_seq"], 0)
+        finally:
+            await transport.close()
+            simulator.close()
+
+    async def test_runtime_runner_merges_manifests_metrics_and_timeline_audit(self):
+        experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            executor = AsyncSimRuntimeBenchmarkExecutor(
+                experiment, runtime_factory=FinishedRuntime, timeout_s=2, max_actions=3,
+            )
+            executor.validate_profile("fake AsyncSim joint policy", profile().streams)
+            plan = BenchmarkPlan(
+                "fake AsyncSim joint policy", (4,), "fake", "fake-checkpoint",
+                (BenchmarkCondition.asynchronous(profile()),),
+                metadata={"controller": "manimux", "manimux_git_commit": "test-sha"},
+            )
+            (written,) = await BenchmarkRunner(executor, directory, git_commit="parent-sha").run(plan)
+            manifest = load_json(written / "_manifest.json")
+            result = load_json(written / "_result.json")
+            audit = load_json(written / "_audit.json")
+            metrics = load_json(written / "_async_metrics.json")
+            resolved = load_json(written / "_manimux_config.json")
+            self.assertEqual(manifest["metadata"]["manimux_git_commit"], "test-sha")
+            self.assertEqual(result["extra"]["manimux_session_id"], "manimux-fake")
+            self.assertEqual(audit["manimux_events"][0]["request_seq"], 1)
+            self.assertEqual(audit["actions"][0]["command_seq"], 2)
+            self.assertEqual(metrics["commands"]["last_applied"]["plan_id"], "p1")
+            self.assertEqual(resolved["robot"]["type"], "asyncsim")
+            self.assertEqual(json.loads((written / "packets/index.jsonl").read_text())["payload"], None)
+
+    async def test_profile_mismatch_fails_before_network(self):
+        executor = AsyncSimRuntimeBenchmarkExecutor(
+            ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml",
+            runtime_factory=FinishedRuntime,
+        )
+        with self.assertRaisesRegex(ValueError, "task does not match"):
+            executor.validate_profile("wrong task", profile().streams)
+        with self.assertRaisesRegex(ValueError, "profile lacks"):
+            executor.validate_profile("fake AsyncSim joint policy", {"proprio.joint_state": object()})
+
+    async def test_unfinished_episode_is_not_written_as_success(self):
+        experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            executor = AsyncSimRuntimeBenchmarkExecutor(
+                experiment, runtime_factory=UnfinishedRuntime, timeout_s=2, max_actions=3,
+            )
+            plan = BenchmarkPlan(
+                "fake AsyncSim joint policy", (4,), "fake", "fake-checkpoint",
+                (BenchmarkCondition.asynchronous(profile()),),
+            )
+            with self.assertRaisesRegex(RuntimeError, "did not terminate"):
+                await BenchmarkRunner(executor, directory).run(plan)
+            self.assertFalse(list(Path(directory).rglob("_result.json")))
+
+    async def test_entry_defaults_to_manimux_and_requires_experiment(self):
+        options = _parser().parse_args([
+            "--task", "task", "--policy", "policy", "--checkpoint", "checkpoint",
+            "--profile", str(ROOT / "async_config/profiles/zero_delay.yml"), "--seeds", "1",
+        ])
+        self.assertEqual(options.controller, "manimux")
+        with self.assertRaisesRegex(ValueError, "--experiment is required"):
+            await _run(options)
+        options.controller = "legacy"
+        with self.assertRaisesRegex(ValueError, "--policy-url is required"):
+            await _run(options)
+
+    async def test_entry_selects_runtime_and_writes_merged_manifest(self):
+        experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = dump_profile(profile(), root / "profile.yml")
+            options = _parser().parse_args([
+                "--experiment", str(experiment), "--task", "fake AsyncSim joint policy",
+                "--policy", "fake", "--checkpoint", "fake-checkpoint",
+                "--profile", str(source), "--seeds", "4", "--output", str(root / "runs"),
+            ])
+
+            def make_executor(*_args, **_kwargs):
+                return AsyncSimRuntimeBenchmarkExecutor(
+                    experiment, runtime_factory=FinishedRuntime, timeout_s=2, max_actions=3,
+                )
+
+            with patch(
+                "async_benchmark.manimux_runtime_executor.AsyncSimRuntimeBenchmarkExecutor",
+                side_effect=make_executor,
+            ):
+                (written,) = await _run(options)
+            metadata = load_json(written / "_manifest.json")["metadata"]
+            self.assertEqual(metadata["controller"], "manimux")
+            self.assertEqual(metadata["experiment_path"], str(experiment))
+            self.assertEqual(metadata["wire_version"], "v1")
+
+
+if __name__ == "__main__":
+    unittest.main()

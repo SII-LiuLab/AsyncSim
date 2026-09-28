@@ -2,7 +2,7 @@
 
 **文档日期：** 2026-09-28  
 **适用仓库：** AsyncSim、`manimux/` submodule  
-**状态：** 设计与实施计划
+**状态：** 实施中（阶段 0–4 与阶段 5 部分能力已提交；阶段 6 离线路径已验证，真实 rollout 待验收）
 
 ## 1. 背景与当前状态
 
@@ -616,6 +616,25 @@ capability 的 fake worker 验证，尚未接真实模型采样钩子。AAC 依�
 将 `scripts/run_async_benchmark.py` 改为启动或连接 ManiMux `AsyncSimRuntime`，并把 ManiMux run manifest 与 AsyncSim result manifest 合并。
 
 原 `async_mux` 路径保留为回归基线，直到新路径完成相同 seed、相同 checkpoint 的结果对比。
+
+已实现的主入口默认选择 `--controller manimux`，要求 `--experiment` 指向已加载校验的
+ManiMux AsyncSim 实验；`--controller legacy` 保留旧路径。新路径逐 seed 启动独立
+runtime，连接预先启动的 AsyncSim server，由 ManiMux worker 推理、adapter 解码、
+timeline 拼接、executor 发送单条 canonical command。CLI 的 `--profile` 必须
+与服务端实际启动时使用的 profile 相同；当前协议只验证实验所需 stream 存在于
+本地 profile，服务端未提供 profile hash 握手，因此尚不能自动证明两端配置一致。
+
+每个 run 的 `_manifest.json` 记录父仓库提交、ManiMux/XPolicyLab 提交、实验
+配置路径与 SHA-256、wire 版本和 controller；`_manimux_config.json` 保存解析
+后的配置。`_audit.json` 关联 request_seq、plan_id、command_seq、command ack
+与 snapshot 选择；`_async_metrics.json` 保存 AsyncSim command 的 applied_seq、
+last_applied 等指标，并继续生成不含图像 payload 的 packet index。episode 在
+控制步数上限前未终止时明确报错，不将未完成 rollout 写成成功结果。
+
+阶段 6 已用 fake policy + fake AsyncSim 的真实 WebSocket/msgpack 通路验证，
+但没有匹配 checkpoint、服务端 profile 身份握手或真实 RoboDojo 结果对比。
+在这些约束解除前，不满足第 10 节的完成定义。`websockets` 同步客户端已
+改用上下文管理连接，离线传输回归不再发出 connect() 弃用警告。
 
 ## 8. 测试计划
 
