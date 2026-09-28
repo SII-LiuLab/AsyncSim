@@ -568,11 +568,13 @@ gripper joints；canonical 每臂为 6 个弧度关节位置加 1 个归一化 `
 阶段 4 现有验证限于 CPU fake RoboDojo 工厂级闭环；缺失资产恢复后还需
 重新检查 state/group 维度、夹爪量程、物理控制与任务结果。
 
-阶段 5 已实现并离线验证：fixed-delay profile 的 canonical command 延迟，
-ManiMux 原有 smooth executor 和 ACT temporal ensemble；RTC、AAC、PAINT、
-DVAC、process/independent decoding 尚未接入 AsyncSimRuntime，不能仅通过
-修改实验算法字段启用。固定延迟下的真实 RoboDojo rollout 也因上述资产缺失
-尚未验证。
+阶段 5 已实现并离线验证：fixed-delay profile 的 canonical command 延迟、
+ManiMux 原有 smooth executor、ACT temporal ensemble，以及 RTC、PAINT、DVAC
+的策略请求和 canonical timeline 路径。RTC/PAINT/DVAC 只用声明相应 sampling
+capability 的 fake worker 验证，尚未接真实模型采样钩子。AAC 依赖实体机器人
+配置；process/independent decoding 需要额外解码进程生命周期，均明确拒绝，
+不能仅通过修改实验算法字段启用。固定延迟下的真实 RoboDojo rollout 也因
+上述资产缺失尚未验证，阶段 5 尚未全部完成。
 
 ### 阶段 3：接入 ManiMux policy pipeline
 
