@@ -17,7 +17,8 @@ class AsyncSimRuntimeBenchmarkExecutor:
 
     def __init__(
         self, experiment: str | Path, *, endpoint: str | None = None,
-        policy_url: str | None = None, timeout_s: float = 3600.0,
+        policy_url: str | None = None, local: str | Path | None = None,
+        timeout_s: float = 3600.0,
         request_timeout_s: float = 900.0, max_actions: int = 10_000,
         runtime_factory: Callable[..., Any] | None = None,
     ) -> None:
@@ -25,7 +26,7 @@ class AsyncSimRuntimeBenchmarkExecutor:
         from manimux.runtime.asyncsim import AsyncSimRuntime
 
         self.experiment = Path(experiment).expanduser().resolve()
-        self.config = load_config(self.experiment)
+        self.config = load_config(self.experiment, local=local)
         if self.config["robot"]["type"] != "asyncsim":
             raise ValueError("benchmark experiment must select robot.type=asyncsim")
         if self.config["policy"]["worker"] == "xpolicylab_ws" and not self.config["policy"]["expected_backend"]:

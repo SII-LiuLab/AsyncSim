@@ -30,6 +30,7 @@ from async_benchmark import (  # noqa: E402
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run an AsyncSim benchmark through ManiMux")
     parser.add_argument("--experiment", type=Path, required=True, help="ManiMux AsyncSim experiment YAML")
+    parser.add_argument("--local", type=Path, help="ManiMux station binding for policy and checkpoint")
     parser.add_argument("--asyncsim-url", help="override the experiment's AsyncSim endpoint")
     parser.add_argument("--policy-url", help="override the experiment's XPolicyLab endpoint")
     parser.add_argument("--task", required=True)
@@ -64,6 +65,7 @@ async def _run(args: argparse.Namespace) -> tuple[Path, ...]:
 
     executor = AsyncSimRuntimeBenchmarkExecutor(
         args.experiment, endpoint=args.asyncsim_url, policy_url=args.policy_url,
+        local=args.local,
         timeout_s=args.timeout, request_timeout_s=args.request_timeout,
         max_actions=args.max_actions,
     )

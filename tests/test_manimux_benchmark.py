@@ -159,7 +159,9 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pi05_profiles_require_real_instruction_stream(self):
         experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_insert_key.yaml"
-        executor = AsyncSimRuntimeBenchmarkExecutor(experiment)
+        local = ROOT / "manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
+        executor = AsyncSimRuntimeBenchmarkExecutor(experiment, local=local)
+        self.assertTrue(Path(executor.config["policy"]["expected_backend"]["model"]["model_root"]).is_dir())
         for name in ("manimux_pi05_zero_delay", "manimux_pi05_fixed_delay"):
             loaded = load_profile(ROOT / f"async_config/profiles/{name}.yml")
             executor.validate_profile("insert_key", loaded.streams)
