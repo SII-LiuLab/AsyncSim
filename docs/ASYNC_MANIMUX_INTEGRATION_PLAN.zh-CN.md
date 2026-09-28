@@ -9,7 +9,10 @@
 ## 1. 最终架构与实施决定
 
 ```text
-XPolicyLab policy server
+RoboDojo/XPolicyLab/policy/Pi_05/checkpoints（只读权重和 norm_stats）
+       | 只读加载；不导入 RoboDojo 的 XPolicyLab 源码
+       v
+manimux/XPolicyLab 的 Pi_05 policy server（模型加载、预处理、归一化与推理）
        ^ 推理请求/响应
        |
 ManiMux AsyncSimRuntime（独立于 EdgeRuntime）
@@ -17,11 +20,13 @@ ManiMux AsyncSimRuntime（独立于 EdgeRuntime）
   -> ActionTimeline -> Executor / SafetyGuard
        | read_snapshot / submit_command（WebSocket + msgpack v1）
        v
-AsyncSim server -> AsyncEpisodeRuntime -> RoboDojo / Isaac Sim
+AsyncSim server -> AsyncEpisodeRuntime -> RoboDojo / Isaac Sim（冻结第三方仿真）
                   传感器采样/延迟       关节目标/physics/reward
 ```
 
 ManiMux 持有模型推理、策略动作解码、chunk 拼接/裁剪/blend/替换、timeline、平滑和安全检查。AsyncSim 只持有仿真器、异步观测、canonical joint command 的校验/延迟/保持/过期、RoboDojo 低层映射及任务结果。两侧不得同时进行策略动作拼接或 IK。
+
+**第三方边界：** `RoboDojo/` 是冻结引用。其 `XPolicyLab` 不承担本项目的模型服务，也不接受集成补丁；只读使用官方 Pi_05 checkpoint、norm_stats、仿真任务和 assets。模型服务由 `manimux/XPolicyLab` 中的 `Pi_05` adapter 和 WebSocket server 实现，ManiMux 的 `xpolicylab_ws` worker 消费其结果。启动入口为 `manimux/manimux/servers/asyncsim_pi05.py`，其导入路径必须指向 ManiMux 自有 XPolicyLab；checkpoint 路径指向 RoboDojo 并不意味着导入其 Python 实现。
 
 **唯一异步控制路径是 ManiMux `AsyncSimRuntime`。** 根目录旧 `async_mux/`、旧 benchmark executor、`submit_action`、`ActionPacket`/`ActionAck`、`ActionBuffer`/`ActionScheduler`、旧 RoboDojo 策略动作转换器和适配器中的 chunk 队列均已删除。`--controller legacy` 不再支持。`poll`/`get_latest` 是只读诊断接口；同步结果导入仅用于结果比较，不是第二套异步控制器。
 
@@ -38,6 +43,7 @@ ManiMux 持有模型推理、策略动作解码、chunk 拼接/裁剪/blend/替�
 ### 后续工作
 
 - 用已核对 action contract 的真实 checkpoint 完成 `insert_key`、`match_and_pick_from_conveyor` 的 zero-delay/fixed-delay rollout；逐 seed 保存推理输出和成功率。
+- 在 ManiMux 的模型环境核验 `XPolicyLab.__file__`、CUDA 运算、Pi_05 服务握手和真实 forward；不得启动或修改 RoboDojo 的 XPolicyLab 服务。
 - 对尚未验证的策略（RTC、ACT、AAC、PAINT、DVAC 等）逐项检查 canonical joint 输出、chunk 边界、deadline 与 stale response；不把策略逻辑搬入 AsyncSim。
 - 如需命令级回放，给 ManiMux audit 中的 command ack 补上发送时使用的 `issued_sim_ts`、`apply_after_sim_ts` 和 `expires_at_sim_ts`；不要由无时间戳的 ack 推断应用时间。
 - 核实政策服务器能力握手和 profile 身份，必要时增加两端 profile hash/contract 校验。除可复用的无硬件小工具外，不修改 `EdgeRuntime`。
