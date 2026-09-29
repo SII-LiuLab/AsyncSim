@@ -40,3 +40,23 @@ JAX 0.5.3 在 RTX 5090 上执行 CUDA 运算；HELLO 报告的模型路径和实
 本次 episode 自然结束但失败（700 动作，`success_rate=0.0`）；它与上表同 seed
 成功运行的结果不同。两次的仿真/墙钟比率分别为约 0.220 和 0.214，单次对比
 不足以判断录制是否影响任务成功率，不能把本次视频标为成功案例。录像文件不提交仓库。
+
+## 零观测延迟与动作前端裁剪复评（2026-09-29）
+
+`match_and_pick_from_conveyor` seed 0 使用 Pi_05 专用 fixed-delay profile：所有
+观测流的模拟传输延迟为 0，保留 20 ms 命令应用延迟；ManiMux 默认异步策略改为
+`skip_elapsed_steps`，其余仍为 `single_inflight`、`direct`、`blend_policy_steps: 0`。
+独立运行结果保留在
+`async_eval_result/pi05_zero_obs_trimmed_fixed_delay/match_and_pick_from_conveyor--Pi_05--async_fixed_delay--seed-0--93eb273b9f/`。
+
+本次 episode 自然结束但失败：700 个实际动作、`success_rate=0.0`、
+`score=0.0`，仿真时长约 28.132 秒。192 次推理响应中，191 个计划被接受且
+均裁剪了前端动作（平均约 9.4 步、最大 10 步）；最初的一个计划因
+`no_future_horizon` 被拒绝。700 条 canonical 命令全部应用，无过期；
+相邻提交命令的仿真时间间隔中位数仍约为 36 ms，远大于动作轨迹的 4 ms
+步长，不能把前端裁剪等同于控制频率问题已解决。
+
+`verify_async_overlap.py` 和 `replay_async_run.py` 均通过。三路录像分别为
+`episode_0000000_cam_{head,left_wrist,right_wrist}_fail.mp4`，`ffprobe`
+核验均为 H.264、640x480、25 FPS、704 帧；头部录像首、中、末帧可解码且
+非空。单 seed 复评不能证明动作裁剪或观测延迟变化对任务成功率的因果影响。
