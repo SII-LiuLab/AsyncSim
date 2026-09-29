@@ -129,7 +129,8 @@ cleanup() {
 }
 
 wait_for_port() {
-    local pid="$1" port="$2" label="$3" timeout="$4" log="$5" deadline=$((SECONDS + timeout))
+    local pid="$1" port="$2" label="$3" timeout="$4" log="$5"
+    local deadline=$((SECONDS + timeout))
     while ((SECONDS < deadline)); do
         if ! kill -0 "$pid" 2>/dev/null; then
             tail -n 40 "$log" >&2 || true
