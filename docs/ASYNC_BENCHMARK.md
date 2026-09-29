@@ -174,6 +174,15 @@ PYTHONPATH=/tmp/asynsim-test-deps:manimux /home/jw/miniconda3/envs/RoboDojo/bin/
 fixed-delay 的任务 `success_rate` 为 1.0，其余三组为 0.0。单 seed 与无同步基线
 不能用于推断总体成功率或异步惩罚。
 
+RTC 对照实验使用
+`manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_match_and_pick_from_conveyor_rtc.yaml`，
+模型服务和 benchmark 均将 `EXPERIMENT` 设为此文件，仿真服务仍用相同任务和
+`manimux_pi05_fixed_delay.yml` profile。该配置保留 25 Hz 控制与 40 ms 模型
+动作间隔，`chunk_policy_steps: 12` 对应 RTC 的最小执行步数；模型能力握手必须
+包含 `rtc`。输出目录与默认策略分开，例如
+`--output async_eval_result/pi05_rtc_25hz_fixed_delay`。本机 seed 0 的实际结果
+和三路录像见 `docs/PI05_EVAL_REPORT.zh-CN.md`。
+
 ## Profile 与时间语义
 
 可直接使用三组配置：

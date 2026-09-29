@@ -46,7 +46,7 @@ ManiMux 持有模型推理、策略动作解码、chunk 拼接/裁剪/blend/替�
 ### 后续工作
 
 - 扩展相同 checkpoint 和配置下的多 seed 评测，导入可比的官方同步基线；单 seed 的成功/失败不能代表成功率分布。
-- 对尚未验证的策略（RTC、ACT、AAC、PAINT、DVAC 等）逐项检查 canonical joint 输出、chunk 边界、deadline 与 stale response；不把策略逻辑搬入 AsyncSim。
+- RTC 已接入仿真时间 timeline，并在 Pi_05 输送带 seed 0 真实任务上验证条件推理、动作替换与录像；仍存在计划被拒绝后的命令空档。对其他尚未验证的策略（ACT、AAC、PAINT、DVAC 等）逐项检查 canonical joint 输出、chunk 边界、deadline 与 stale response；不把策略逻辑搬入 AsyncSim。
 - 如需命令级回放，给 ManiMux audit 中的 command ack 补上发送时使用的 `issued_sim_ts`、`apply_after_sim_ts` 和 `expires_at_sim_ts`；不要由无时间戳的 ack 推断应用时间。
 - 核实政策服务器能力握手和 profile 身份，必要时增加两端 profile hash/contract 校验。除可复用的无硬件小工具外，不修改 `EdgeRuntime`。
 

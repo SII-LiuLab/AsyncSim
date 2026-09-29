@@ -83,3 +83,26 @@ JAX 0.5.3 在 RTX 5090 上执行 CUDA 运算；HELLO 报告的模型路径和实
 核验均为 H.264、640x480、25 FPS、731 帧（约 29.24 秒），OpenCV
 可解码首末帧且画面有变化。录像未提交。与上轮 4 ms 配置的单 seed
 结果对比不能单独证明轨迹平滑度或任务成功率有改善。
+
+## Pi_05 RTC 异步复评（2026-09-29）
+
+使用 `manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_match_and_pick_from_conveyor_rtc.yaml`
+重新运行输送带任务 seed 0；官方 checkpoint、40 ms 模型动作间隔、25 Hz 控制、
+zero-obs/20 ms command fixed-delay profile、`direct` 执行器和录像方式与上轮一致。
+RTC 设为最小执行 12 步、初始延迟估计 4 步、`beta=9.1`，继续按仿真时间
+推进 timeline，并对过时 chunk 使用 `skip_elapsed_steps`。RoboDojo 第三方源码未修改。
+
+独立产物位于
+`async_eval_result/pi05_rtc_25hz_fixed_delay/match_and_pick_from_conveyor--Pi_05--async_fixed_delay--seed-0--93eb273b9f/`。
+任务在 700 个实际动作后失败：`success_rate=0.0`、`score=0.0`，仿真时长
+约 29.608 秒。审计记录 52 次推理，其中 49 次提交了 RTC 条件轨迹；
+50 个计划被接受，均裁去 1 个前端动作点；2 个计划因 `no_future_horizon`
+被拒绝。701 条命令被接受、700 条实际应用、无过期；相邻发送命令的
+`issued_sim_ts` 间隔中位数为 36 ms、P95 为 40 ms，但第 53 到 54 条之间
+有约 832 ms 的空档，第 54 条为 hold，该段附近一个计划被拒绝。
+`verify_async_overlap.py` 与 `replay_async_run.py` 均通过。
+
+三路 `episode_0000000_cam_{head,left_wrist,right_wrist}_fail.mp4` 均为 H.264、
+640x480、25 FPS、741 帧；OpenCV 可解码首末帧且画面有变化。视频不提交仓库。
+与上轮默认异步策略的同 seed 单次失败结果相比，RTC 并未在这次实验中使任务成功；
+不能据此推断 RTC 对总体成功率或画面平滑度的影响。
