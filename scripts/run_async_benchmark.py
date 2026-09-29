@@ -97,7 +97,15 @@ async def _run(args: argparse.Namespace) -> tuple[Path, ...]:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    written = asyncio.run(_run(args))
+    try:
+        written = asyncio.run(_run(args))
+    except Exception as exc:
+        from manimux.embodiments.asyncsim.client import AsyncSimRemoteError
+
+        if isinstance(exc, AsyncSimRemoteError) and exc.code == "unstable_layout":
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 42
+        raise
     print(json.dumps({"runs": [str(path) for path in written]}, ensure_ascii=False, indent=2))
     return 0
 

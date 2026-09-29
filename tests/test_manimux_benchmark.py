@@ -22,8 +22,10 @@ from scripts.run_async_benchmark import _parser, _run
 from async_runtime.clock import DeterministicClock
 from async_runtime.episode import AsyncEpisodeRuntime
 from async_server.runtime import SimulatorLoop
+from async_server.errors import UnstableLayoutError
 from async_server.server import AsyncSimServer
 from async_server.transport import WebSocketTransport
+from manimux.embodiments.asyncsim.client import AsyncSimClient as ManiMuxAsyncSimClient, AsyncSimRemoteError
 
 
 class FinishedRuntime:
@@ -92,6 +94,39 @@ def profile():
 
 
 class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unstable_reset_round_trips_without_closing_websocket(self):
+        def factory():
+            runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
+
+            def reset():
+                if runtime.seed == 2:
+                    raise UnstableLayoutError("saved scene is unstable")
+
+            runtime.add_reset_handler(reset)
+            return runtime
+
+        simulator = SimulatorLoop(factory, tick_interval_s=0.01)
+        simulator.start()
+        transport = WebSocketTransport(AsyncSimServer(simulator), port=0)
+        await transport.start()
+        try:
+            def client_round_trip():
+                client = ManiMuxAsyncSimClient(transport.uri, timeout_s=2)
+                client.connect()
+                try:
+                    with self.assertRaises(AsyncSimRemoteError) as caught:
+                        client.reset(seed=2)
+                    self.assertEqual(caught.exception.code, "unstable_layout")
+                    self.assertTrue(client.health()["ready"])
+                    self.assertEqual(client.reset(seed=3)["seed"], 3)
+                finally:
+                    client.close()
+
+            await asyncio.to_thread(client_round_trip)
+        finally:
+            await transport.close()
+            simulator.close()
+
     async def test_manimux_worker_through_real_asyncsim_transport(self):
         def factory():
             runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)
