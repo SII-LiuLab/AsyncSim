@@ -144,6 +144,10 @@ ManiMux 的异步推理和动作替换；已有无图像的审计产物不能补
 `manimux_pi05_fixed_delay.yml`，切换任务时同步替换 experiment、`--task` 和
 仿真服务的 `--task-name`，并重启配对的策略服务：
 
+Pi_05 的该 fixed-delay profile 当前仅保留 20 ms 命令应用延迟，所有观测流
+的模拟传输延迟为 0；通用 `fixed_delay.yml` 仍保留原有观测延迟。此前报告中的
+固定延迟运行使用的是旧参数，不与新配置混为同一次实验。
+
 ```bash
 PYTHONPATH=/tmp/asynsim-test-deps:manimux /home/jw/miniconda3/envs/RoboDojo/bin/python scripts/run_async_benchmark.py \
   --experiment "$EXPERIMENT" --local "$LOCAL" \

@@ -122,6 +122,15 @@ class CanonicalRoboDojoTests(unittest.TestCase):
         self.assertAlmostEqual(fixed.streams["proprio.canonical_joint_state"].latency_ms, 3.0)
         self.assertAlmostEqual(fixed.streams["camera.cam_head.rgb"].latency_ms, 80.0)
 
+    def test_pi05_fixed_delay_only_delays_commands(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "async_config/profiles/manimux_pi05_fixed_delay.yml"
+        profile = load_profile(source)
+        self.assertTrue(all(stream.latency_ms == 0.0 for stream in profile.streams.values()))
+        self.assertEqual(profile.commands.apply_delay_ms, 20.0)
+        runtime = profile.create_runtime({name: lambda _stream, ts: ts for name in profile.streams})
+        self.assertAlmostEqual(runtime.command_delay_s, 0.02)
+        self.assertTrue(all(model.latency_s == 0.0 for model in runtime._latency_models.values()))
+
     def test_factory_reset_physics_reward_and_result(self) -> None:
         env = make_env()
         env.reward_manager = FakeRewardManager(success_after=1)
