@@ -25,3 +25,18 @@ JAX 0.5.3 在 RTX 5090 上执行 CUDA 运算；HELLO 报告的模型路径和实
 `async_eval_result/pi05_simtime_overlap/`（插钥匙 zero-delay）和
 `async_eval_result/pi05_validated/`（其余三组）。这些是未提交的运行产物。
 目前只有一个 seed，且未导入匹配的官方同步基线，无法得出总体成功率或异步惩罚。
+
+## 录像接入验证（2026-09-29）
+
+新的 `match_and_pick_from_conveyor` fixed-delay seed 0 评测通过 AsyncSim 服务
+复用 RoboDojo `VideoStreamWriter`，从同一次渲染快照录制 `cam_head`、
+`cam_left_wrist`、`cam_right_wrist`。产物保留在本机
+`async_eval_result/pi05_video_fixed_delay/match_and_pick_from_conveyor--Pi_05--async_fixed_delay--seed-0--1bf5650dc5/`，
+分别为 `episode_0000000_cam_{head,left_wrist,right_wrist}_fail.mp4`。
+三个文件经 `ffprobe` 检查均为 H.264、640x480、25 FPS、711 帧，OpenCV
+可解码首末帧且画面有变化。`verify_async_overlap.py` 和
+`replay_async_run.py` 均通过。
+
+本次 episode 自然结束但失败（700 动作，`success_rate=0.0`）；它与上表同 seed
+成功运行的结果不同。两次的仿真/墙钟比率分别为约 0.220 和 0.214，单次对比
+不足以判断录制是否影响任务成功率，不能把本次视频标为成功案例。录像文件不提交仓库。

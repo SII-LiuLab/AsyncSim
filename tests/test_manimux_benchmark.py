@@ -114,7 +114,9 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
 
         simulator = SimulatorLoop(factory, tick_interval_s=0.01)
         simulator.start()
-        transport = WebSocketTransport(AsyncSimServer(simulator, recording_root="/tmp"), port=0)
+        transport = WebSocketTransport(
+            AsyncSimServer(simulator, recording_root=tempfile.gettempdir()), port=0,
+        )
         await transport.start()
         try:
             experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
