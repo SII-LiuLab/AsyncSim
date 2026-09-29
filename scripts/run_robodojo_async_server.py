@@ -32,6 +32,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--tick-interval", type=float, default=0.0)
     parser.add_argument("--startup-timeout", type=float, default=900.0)
+    parser.add_argument(
+        "--recording-root", type=Path, default=PROJECT_ROOT / "async_eval_result",
+        help="allow per-eval video output only beneath this directory",
+    )
     AppLauncher.add_app_launcher_args(parser)
     return parser
 
@@ -69,7 +73,10 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
         command_timeout_s=args.startup_timeout,
     )
     transport = WebSocketTransportThread(
-        WebSocketTransport(AsyncSimServer(simulator), host=args.host, port=args.port),
+        WebSocketTransport(
+            AsyncSimServer(simulator, recording_root=args.recording_root),
+            host=args.host, port=args.port,
+        ),
         startup_timeout_s=args.startup_timeout,
     )
 

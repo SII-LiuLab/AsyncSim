@@ -132,6 +132,14 @@ joint target。长推理间隙由 AsyncSim 保持最后目标，TTL 为 35 个�
   --host 127.0.0.1 --port 18765 --tick-interval 0.004 --headless --enable_cameras
 ```
 
+AsyncSim 服务默认只允许把录像写入本仓库的 `async_eval_result/`；使用其他
+`--output` 根目录时，启动服务时显式传入 `--recording-root <输出根目录>`。
+benchmark 在 reset 时绑定当前 run 目录，按 RoboDojo 的 `VideoStreamWriter`
+从渲染后的相机观测录制三路视频，任务结束时生成
+`episode_0000000_cam_{head,left_wrist,right_wrist}_{success,fail}.mp4`。
+录像与 RoboDojo 官方同步评测的视频一样是 RGB 相机视角，但本路径继续使用
+ManiMux 的异步推理和动作替换；已有无图像的审计产物不能补生成视频。
+
 第三个终端执行 eval；固定延迟时将上述两处 profile 都替换成
 `manimux_pi05_fixed_delay.yml`，切换任务时同步替换 experiment、`--task` 和
 仿真服务的 `--task-name`，并重启配对的策略服务：

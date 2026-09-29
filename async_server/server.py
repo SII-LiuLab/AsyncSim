@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 import importlib
 import math
+from pathlib import Path
 import signal
 from typing import Any
 
@@ -20,9 +21,13 @@ from async_server.session import ClientSession, DuplicateRequestError, SessionEr
 class AsyncSimServer:
     """校验协议并将仿真操作投递到唯一 simulator loop。"""
 
-    def __init__(self, simulator: SimulatorLoop, *, request_cache_size: int = 256):
+    def __init__(
+        self, simulator: SimulatorLoop, *, request_cache_size: int = 256,
+        recording_root: str | Path | None = None,
+    ):
         self.simulator = simulator
         self.sessions = SessionManager(cache_size=request_cache_size)
+        self.recording_root = None if recording_root is None else Path(recording_root).resolve()
 
     def open_session(self) -> ClientSession:
         return self.sessions.create()
@@ -93,6 +98,7 @@ class AsyncSimServer:
                 "reset",
                 seed=self._optional_seed(payload.get("seed")),
                 episode_id=self._optional_string(payload.get("episode_id"), "episode_id"),
+                recording_directory=self._recording_directory(payload.get("recording_directory")),
             )
             session.bind_episode(result["episode_id"])
             return result
@@ -174,6 +180,22 @@ class AsyncSimServer:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ProtocolError("seed must be a non-negative integer or null")
         return value
+
+    def _recording_directory(self, value: Any) -> str | None:
+        if value is None:
+            return None
+        if self.recording_root is None:
+            raise ProtocolError("server does not allow episode recording")
+        directory = Path(self._string(value, "recording_directory"))
+        if not directory.is_absolute():
+            raise ProtocolError("recording_directory must be absolute")
+        try:
+            resolved = directory.resolve(strict=True)
+        except OSError as exc:
+            raise ProtocolError("recording_directory does not exist") from exc
+        if not resolved.is_dir() or not resolved.is_relative_to(self.recording_root):
+            raise ProtocolError("recording_directory must be a directory under recording_root")
+        return str(resolved)
 
     @staticmethod
     def _optional_seq(value: Any) -> int | None:

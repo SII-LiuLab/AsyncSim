@@ -70,6 +70,19 @@ class RenderAndSensorAdapterTests(unittest.TestCase):
         self.assertEqual(len(runtime.poll("camera.front.rgb")), 2)
         self.assertEqual(obs_manager.render_calls, 2)
 
+    def test_vision_callback_runs_once_for_coalesced_camera_streams(self) -> None:
+        obs_manager = FakeObsManager()
+        snapshots = []
+        sensors = SensorAdapter(
+            obs_manager, render_adapter=RenderAdapter(obs_manager),
+            on_vision_snapshot=snapshots.append,
+        )
+        sensors.capture("camera.front.rgb", 0.0)
+        sensors.capture("camera.front.depth", 0.0)
+        self.assertEqual(len(snapshots), 1)
+        sensors.capture("camera.front.rgb", 0.1)
+        self.assertEqual(len(snapshots), 2)
+
 
 class FakeMetaControl:
     def __init__(self, control):

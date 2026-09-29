@@ -198,7 +198,10 @@ class SimulatorLoop:
             result["canonical_group_dims"] = self.runtime.command_group_dims
             return result
         if operation == "reset":
-            result = self.runtime.reset(seed=payload.get("seed"), episode_id=payload.get("episode_id"))
+            result = self.runtime.reset(
+                seed=payload.get("seed"), episode_id=payload.get("episode_id"),
+                recording_directory=payload.get("recording_directory"),
+            )
             self._last_error = None
             self._auto_tick = True
             return result.to_dict()

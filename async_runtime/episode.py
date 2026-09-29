@@ -65,6 +65,7 @@ class AsyncEpisodeRuntime:
         self.state = EpisodeState.CREATED
         self.episode_id: str | None = None
         self.seed: int | None = None
+        self.recording_directory: str | None = None
         self._episode_counter = itertools.count(1)
         self._buffers: dict[str, StreamBuffer] = {}
         self._pending_stream_packets: dict[str, list[StreamPacket]] = {}
@@ -166,9 +167,13 @@ class AsyncEpisodeRuntime:
         if first_error is not None:
             raise first_error
 
-    def reset(self, seed: int | None = None, episode_id: str | None = None) -> EpisodeInfo:
+    def reset(
+        self, seed: int | None = None, episode_id: str | None = None,
+        recording_directory: str | None = None,
+    ) -> EpisodeInfo:
         self.state = EpisodeState.RESETTING
         self.seed = seed
+        self.recording_directory = recording_directory
         self.episode_id = episode_id or f"episode-{next(self._episode_counter):06d}"
         self.clock.reset(0.0)
         self.stream_scheduler.reset(0.0)

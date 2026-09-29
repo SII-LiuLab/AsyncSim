@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 from threading import Thread, current_thread
 import time
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -165,6 +167,32 @@ class ServerDispatchTests(unittest.TestCase):
         })
         self.assertFalse(unsupported.ok)
         self.assertEqual(unsupported.error["code"], "invalid_request")
+
+    def test_recording_directory_requires_server_root_and_cannot_escape_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            allowed = root / "episode"
+            allowed.mkdir()
+            denied = self.request("recording-denied", "reset", {
+                "recording_directory": str(allowed),
+            })
+            self.assertEqual(denied.error["code"], "invalid_request")
+
+            server = AsyncSimServer(self.simulator, recording_root=root)
+            session = server.open_session()
+            try:
+                def request(request_id, recording_directory):
+                    return server.handle(session.session_id, Request(request_id, "reset", {
+                        "recording_directory": str(recording_directory),
+                    }))
+
+                self.assertFalse(request("relative", "episode").ok)
+                self.assertFalse(request("escaped", Path(directory).parent).ok)
+                accepted = request("accepted", allowed)
+                self.assertTrue(accepted.ok)
+                self.assertEqual(self.simulator.runtime.recording_directory, str(allowed.resolve()))
+            finally:
+                server.disconnect(session.session_id)
 
 
 class ThreadedTransportTests(unittest.TestCase):

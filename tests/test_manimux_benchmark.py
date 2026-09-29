@@ -31,8 +31,9 @@ class FinishedRuntime:
         self.config = config
         self.client = client
 
-    def run_policy(self, *, seed, max_steps, timeout_s):
+    def run_policy(self, *, seed, max_steps, timeout_s, recording_directory):
         assert (seed, max_steps, timeout_s) == (4, 3, 2.0)
+        assert recording_directory.is_dir()
         return {
             "session_id": "manimux-fake", "episode_id": "episode-fake",
             "accepted_plans": 1, "rejected_plans": 0, "rejection_reasons": [],
@@ -63,8 +64,11 @@ class FinishedRuntime:
 
 
 class UnfinishedRuntime(FinishedRuntime):
-    def run_policy(self, *, seed, max_steps, timeout_s):
-        run = super().run_policy(seed=seed, max_steps=max_steps, timeout_s=timeout_s)
+    def run_policy(self, *, seed, max_steps, timeout_s, recording_directory):
+        run = super().run_policy(
+            seed=seed, max_steps=max_steps, timeout_s=timeout_s,
+            recording_directory=recording_directory,
+        )
         run["asyncsim_result"]["state"] = "running"
         return run
 
@@ -72,9 +76,12 @@ class UnfinishedRuntime(FinishedRuntime):
 class CapturingRuntime(FinishedRuntime):
     submitted_budget = None
 
-    def run_policy(self, *, seed, max_steps, timeout_s):
+    def run_policy(self, *, seed, max_steps, timeout_s, recording_directory):
         type(self).submitted_budget = max_steps
-        return super().run_policy(seed=seed, max_steps=3, timeout_s=timeout_s)
+        return super().run_policy(
+            seed=seed, max_steps=3, timeout_s=timeout_s,
+            recording_directory=recording_directory,
+        )
 
 
 def profile():
@@ -107,7 +114,7 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
 
         simulator = SimulatorLoop(factory, tick_interval_s=0.01)
         simulator.start()
-        transport = WebSocketTransport(AsyncSimServer(simulator), port=0)
+        transport = WebSocketTransport(AsyncSimServer(simulator, recording_root="/tmp"), port=0)
         await transport.start()
         try:
             experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"

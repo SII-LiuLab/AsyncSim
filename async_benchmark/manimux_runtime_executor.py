@@ -67,6 +67,7 @@ class AsyncSimRuntimeBenchmarkExecutor:
         runtime = self.runtime_factory(config, client=client)
         run = await asyncio.to_thread(
             runtime.run_policy, seed=request.seed,
+            recording_directory=request.output_directory,
             max_steps=min(
                 config["run"].get("max_command_submissions", config["run"]["max_control_steps"]),
                 self.max_actions,

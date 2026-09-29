@@ -16,6 +16,7 @@ from async_runtime.adapters import (
     TaskStatus,
 )
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
+from async_server.recording import RoboDojoVideoRecorder
 
 SeedTransform = Callable[[int | None, int], Any]
 
@@ -41,6 +42,9 @@ def build_robodojo_runtime(
     obs_manager = getattr(env, "obs_manager", None)
     if obs_manager is None:
         raise TypeError("RoboDojo environment must provide obs_manager")
+    if env.num_envs != 1:
+        raise ValueError("AsyncSim canonical commands currently require num_envs=1")
+    recorder = RoboDojoVideoRecorder(obs_manager.collect_freq)
     render = RenderAdapter(obs_manager)
     mapper = CanonicalJointMapper(env.robot_manager)
     if "proprio.canonical_joint_state" not in profile.streams:
@@ -50,6 +54,7 @@ def build_robodojo_runtime(
         env_idx_list=env_idx_list,
         render_adapter=render,
         stream_extractors={"proprio.canonical_joint_state": mapper.state_payload},
+        on_vision_snapshot=recorder.record,
     )
     runtime = profile.create_runtime({stream: sensors.capture for stream in profile.streams})
     task = TaskAdapter(env)
@@ -68,14 +73,24 @@ def build_robodojo_runtime(
     actions.bind(runtime)
 
     def reset_task() -> None:
+        recorder.abort()
         seed = runtime.seed
         if seed_transform is not None:
             seed = seed_transform(seed, task.num_envs)
         task.reset(seed=seed)
         sensors.reset()
+        recorder.start(runtime.recording_directory)
 
     runtime.add_reset_handler(reset_task)
-    runtime.set_result_provider(lambda: _task_result(task.status(), task.result()))
+    def result() -> dict[str, Any]:
+        status = task.status()
+        result = _task_result(status, task.result())
+        if runtime.state in {EpisodeState.SUCCEEDED, EpisodeState.FAILED, EpisodeState.FINISHED}:
+            result["videos"] = recorder.finish(all(status.success))
+        return result
+
+    runtime.set_result_provider(result)
+    runtime.add_close_handler(recorder.abort)
     close = getattr(env, "close", None)
     if callable(close):
         runtime.add_close_handler(close)

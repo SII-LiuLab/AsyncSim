@@ -133,6 +133,8 @@ class CanonicalRoboDojoTests(unittest.TestCase):
         env.reset = lambda **_kwargs: None
 
         class Observations:
+            collect_freq = 25.0
+
             def render_for_capture(self):
                 return None
 

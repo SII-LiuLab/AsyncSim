@@ -23,6 +23,7 @@ class SensorAdapter:
         env_idx_list: Sequence[int] | None = None,
         render_adapter: RenderAdapter | None = None,
         stream_extractors: Mapping[str, StreamExtractor] | None = None,
+        on_vision_snapshot: Callable[[Mapping[int, Mapping[str, Any]]], None] | None = None,
     ):
         get_obs = getattr(obs_manager, "get_obs", None)
         if not callable(get_obs):
@@ -31,6 +32,7 @@ class SensorAdapter:
         self.env_idx_list = None if env_idx_list is None else self._env_indices(env_idx_list)
         self.render_adapter = render_adapter
         self.stream_extractors = dict(stream_extractors or {})
+        self.on_vision_snapshot = on_vision_snapshot
         if any(not callable(extractor) for extractor in self.stream_extractors.values()):
             raise TypeError("all stream extractors must be callable")
         self._cache_ts: float | None = None
@@ -67,6 +69,8 @@ class SensorAdapter:
             observations = self.obs_manager.get_obs(env_idx_list=self.env_idx_list)
             if not isinstance(observations, Mapping):
                 raise TypeError("ObsManager.get_obs() must return a mapping")
+            if needs_vision and self.on_vision_snapshot is not None:
+                self.on_vision_snapshot(observations)
             self._cache = observations
             self._cache_ts = capture_ts
             self._cache_vision_ready = needs_vision
