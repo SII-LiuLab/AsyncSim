@@ -9,12 +9,14 @@ import pytest
 from scripts.plot_asyncsim_chunk_handoff import (
     URDF,
     load_handoff,
+    render_episode,
     sample_committed,
+    seam_centered_ylim,
     x5_link6_xyz,
 )
 
 
-def write_episode(tmp_path: Path, *, conditioned: bool = True) -> Path:
+def write_episode(tmp_path: Path, *, conditioned: bool = True, gap: bool = False) -> Path:
     config = {
         "inference": {
             "algorithm": "rtc", "action_start_mode": "skip_elapsed_steps",
@@ -38,13 +40,14 @@ def write_episode(tmp_path: Path, *, conditioned: bool = True) -> Path:
             {"kind": "plan_committed", "request_seq": 1, "plan_id": "old", "groups": groups,
              "trimmed_steps": 1, "strategy": {"rtc_delay_ms": 40.0}},
             {"kind": "inference_submitted", "request_seq": 2,
-             "observation_time_ns": 1_080_000_000, "conditioned": conditioned},
+             "observation_time_ns": 1_400_000_000 if gap else 1_080_000_000,
+             "conditioned": conditioned},
             {"kind": "plan_committed", "request_seq": 2, "plan_id": "new", "groups": groups,
              "trimmed_steps": 1, "strategy": {"rtc_delay_ms": 40.0}},
         ],
         "actions": [
             {"plan_id": "old", "accepted": True, "issued_sim_ts": 0.08},
-            {"plan_id": "new", "accepted": True, "issued_sim_ts": 0.16},
+            {"plan_id": "new", "accepted": True, "issued_sim_ts": 0.48 if gap else 0.16},
         ],
     }
     (tmp_path / "_manimux_config.json").write_text(json.dumps(config))
@@ -63,9 +66,28 @@ def test_load_handoff_aligns_clocks_and_samples_trimmed_old_plan(tmp_path: Path)
         sample_committed(old, "left_arm", 1_180_000_000, dt_s)
 
 
-def test_unconditioned_handoff_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="not conditioned"):
-        load_handoff(write_episode(tmp_path, conditioned=False), 2)
+def test_unconditioned_handoff_and_expired_old_plan_are_supported(tmp_path: Path) -> None:
+    episode = write_episode(tmp_path, conditioned=False, gap=True)
+    old, new, dt_s, _, _ = load_handoff(episode, 2)
+    assert not new.conditioned
+    with pytest.raises(ValueError, match="does not cover"):
+        sample_committed(old, "left_arm", new.start_ns, dt_s)
+    summaries = render_episode(episode, tmp_path / "analysis")
+    assert len(summaries) == 1
+    assert summaries[0]["old_plan_gap_s"] == pytest.approx(0.32)
+    assert summaries[0]["predicted_link6_seam_mm"] == {"left_arm": None, "right_arm": None}
+    assert Path(summaries[0]["image"]).is_file()
+    assert (tmp_path / "analysis/all-handoffs-overview-01.png").is_file()
+
+
+def test_y_grid_has_exactly_twenty_millimetre_intervals() -> None:
+    low, high = seam_centered_ylim([0.097, 0.099])
+    assert (high - low) == pytest.approx(0.16)
+    assert low <= 0.097 <= 0.099 <= high
+    assert (high - low) / 0.02 == pytest.approx(8)
+    wide_low, wide_high = seam_centered_ylim([-0.2, 0.2])
+    assert wide_low <= -0.2 < 0.2 <= wide_high
+    assert (wide_high - wide_low) / 0.02 == pytest.approx(round((wide_high - wide_low) / 0.02))
 
 
 def test_x5_fk_ignores_gripper_and_moves_with_arm() -> None:
