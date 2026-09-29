@@ -182,6 +182,10 @@ RTC 对照实验使用
 包含 `rtc`。输出目录与默认策略分开，例如
 `--output async_eval_result/pi05_rtc_25hz_fixed_delay`。本机 seed 0 的实际结果
 和三路录像见 `docs/PI05_EVAL_REPORT.zh-CN.md`。
+插钥匙的 RTC 对照改用同目录的 `robodojo_pi05_insert_key_rtc.yaml`，
+default 使用 `robodojo_pi05_insert_key.yaml`；两轮分别写入独立 `--output`
+目录，且共用 `insert_key` 任务的仿真服务和相同 profile。对应的 seed 0
+结果和六路视频位置同样见 `docs/PI05_EVAL_REPORT.zh-CN.md`。
 
 ## Profile 与时间语义
 

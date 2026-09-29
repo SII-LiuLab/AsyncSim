@@ -106,3 +106,32 @@ RTC 设为最小执行 12 步、初始延迟估计 4 步、`beta=9.1`，继续�
 640x480、25 FPS、741 帧；OpenCV 可解码首末帧且画面有变化。视频不提交仓库。
 与上轮默认异步策略的同 seed 单次失败结果相比，RTC 并未在这次实验中使任务成功；
 不能据此推断 RTC 对总体成功率或画面平滑度的影响。
+
+## 插钥匙 default 与 RTC 对照（2026-09-29）
+
+`insert_key` seed 0 分别使用 default ManiMux 策略和 RTC 运行一次。两轮共用
+RoboDojo 官方 Pi_05 checkpoint、40 ms 模型动作间隔、25 Hz 控制、
+零观测注入延迟与 20 ms 命令应用延迟的 fixed-delay profile，以及 `direct`
+执行器。RTC 采用 12 步最小执行、4 步初始延迟估计和 `beta=9.1`；
+各轮独立 reset、独立录像，RoboDojo 第三方源码未修改。
+
+| 推理策略 | 任务成功率 | 原始 score | 实际动作 | 命令提交/应用 | 推理请求/接受计划 | 有条件 RTC 请求 | 仿真时长 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| default | 0.0 | 15.0 | 300 | 300/300 | 8/7 | 0 | 15.268 s |
+| RTC | 0.0 | 0.0 | 300 | 300/300 | 22/21 | 20 | 12.092 s |
+
+两轮均自然结束但失败，无命令过期；各有一个计划因 `no_future_horizon`
+被拒绝。接受的计划均裁去 1 个前端动作点。相邻命令的 `issued_sim_ts`
+间隔中位数及 P95 均为 40 ms；default 最大为 44 ms，RTC 最大为
+584 ms（第 53 到 54 条之间，第 54 条为 hold）。两轮的
+`verify_async_overlap.py` 与 `replay_async_run.py` 均通过。`score` 是任务
+原始分数字段，不能将 default 的 15.0 解释为任务成功。
+
+default 原始产物：
+`async_eval_result/pi05_insert_key_default_25hz_fixed_delay/insert_key--Pi_05--async_fixed_delay--seed-0--6a006fefe1/`；
+RTC 原始产物：
+`async_eval_result/pi05_insert_key_rtc_25hz_fixed_delay/insert_key--Pi_05--async_fixed_delay--seed-0--6a006fefe1/`。
+两组均有 `episode_0000000_cam_{head,left_wrist,right_wrist}_fail.mp4`。
+`ffprobe` 检查六路文件均为 H.264、640x480、25 FPS；default 每路
+382 帧，RTC 每路 303 帧。OpenCV 可解码全部首末帧且画面有变化。
+视频不提交仓库。仅各一个 seed、一次运行，不能据此推断两策略总体优劣。
