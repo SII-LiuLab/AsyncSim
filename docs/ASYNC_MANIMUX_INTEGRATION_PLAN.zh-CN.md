@@ -40,7 +40,7 @@ ManiMux 持有模型推理、策略动作解码、chunk 拼接/裁剪/blend/替�
 - 用独立 `AsyncSimRuntime.run_policy()` 驱动 XPolicyLab worker、capability/expected backend 校验、推理调度和执行；输出 plan、命令 ack、选帧 audit、packet index 与结果。
 - ManiMux runtime 单元测试和 fake policy + fake AsyncSim 的 WebSocket/msgpack 通路已验证；真实 Isaac `insert_key` 完成短程 zero-delay/fixed-delay 保位探针。
 - 官方 checkpoint 已由 `manimux/XPolicyLab` 在 CUDA 上真实加载并 forward；HELLO 中的模型模块、checkpoint、norm_stats 与实验的 expected backend 一致。RoboDojo 的 XPolicyLab 源码未作修改。
-- Pi_05 实验用仿真时间推进 4 ms 动作 timeline，推理超时继续用 monotonic 墙钟；`single_inflight` 在旧计划执行期间补充推理，新计划提交后替换后续动作。启动时等待所需传感器首帧，处理任务恰在命令发送前终止的竞态。
+- Pi_05 实验用仿真时间推进动作 timeline；当前模型动作间隔为 40 ms、目标控制周期为 40 ms（25 Hz），与 RoboDojo 的 4 ms 物理步长分别配置。推理超时继续用 monotonic 墙钟；`single_inflight` 在旧计划执行期间补充推理，新计划提交后替换后续动作。启动时等待所需传感器首帧，处理任务恰在命令发送前终止的竞态。
 - RoboDojo joint 适配器仅将模型预测的夹爪标量裁剪到 `[0, 1]`，与官方同步评测一致；不会修改模型原始数组或臂关节。官方任务动作上限仍为 300/700，延迟条件下的 ManiMux 命令提交保护上限为 600/1400。
 
 ### 后续工作

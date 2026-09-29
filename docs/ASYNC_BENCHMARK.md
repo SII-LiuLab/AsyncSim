@@ -82,7 +82,9 @@ RoboDojo 的 `Pi_05/deploy.yml` 默认使用 `RoboDojo-sim-arx_x5-joint-0/59999`
 由 `ActionTimeline` 替换后续目标。两任务的英文指令直接读取同次 snapshot 的
 `language.instruction`，不能用任务 ID 替代。
 
-ManiMux 使用仿真时间推进 4 ms 动作 timeline，推理超时仍按真实 monotonic 时间计算；
+ManiMux 使用仿真时间推进动作 timeline；当前 Pi_05 实验的模型动作点间隔为
+40 ms，目标控制周期为 40 ms（25 Hz），与 Isaac 的 4 ms 物理步长独立。
+推理超时仍按真实 monotonic 时间计算；
 Isaac 慢于实时运行时不会在墙钟中提前耗尽 chunk。官方同步评测会先把夹爪预测裁剪至
 `[0, 1]`；ManiMux 的 RoboDojo joint 适配器在模型输出边界执行同样的裁剪。
 任务自身保留 300/700 个实际动作上限；固定延迟可能合并未生效的命令，因此两实验
@@ -120,8 +122,8 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH=manimux "$MODEL_PYTHON" -m manimu
 `PYTHONPATH=/tmp/asynsim-test-deps:manimux` 使用隔离依赖目录，该目录仅是临时安装。
 
 另开终端启动仿真（RoboDojo conda 环境），模型首个 chunk 到达前不提交
-hold 命令，避免把任务上限消耗在推理等待；有计划时每 4 ms 发送 canonical
-joint target。长推理间隙由 AsyncSim 保持最后目标，TTL 为 35 个仿真秒，
+hold 命令，避免把任务上限消耗在推理等待；有计划时按 25 Hz 的名义控制周期
+发送 canonical joint target。长推理间隙由 AsyncSim 保持最后目标，TTL 为 35 个仿真秒，
 超过该窗口进入服务端安全保持；这不同于官方同步评测暂停物理时间的行为：
 
 ```bash

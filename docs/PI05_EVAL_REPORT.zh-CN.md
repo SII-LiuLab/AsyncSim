@@ -60,3 +60,26 @@ JAX 0.5.3 在 RTX 5090 上执行 CUDA 运算；HELLO 报告的模型路径和实
 `episode_0000000_cam_{head,left_wrist,right_wrist}_fail.mp4`，`ffprobe`
 核验均为 H.264、640x480、25 FPS、704 帧；头部录像首、中、末帧可解码且
 非空。单 seed 复评不能证明动作裁剪或观测延迟变化对任务成功率的因果影响。
+
+## 模型动作和目标控制均为 25 Hz 的复评（2026-09-29）
+
+将两份 RoboDojo Pi_05 ManiMux 异步实验配置的 `policy.action_dt_s` 改为
+`0.04` 秒、`robot.control_hz` 改为 `25` Hz；RoboDojo/Isaac 的物理步长仍为
+`0.004` 秒，第三方源码未修改。本次只重新运行
+`match_and_pick_from_conveyor`、seed 0，沿用零观测注入延迟、20 ms 命令
+应用延迟和 `skip_elapsed_steps` 的 fixed-delay profile。独立产物位于
+`async_eval_result/pi05_25hz_fixed_delay/match_and_pick_from_conveyor--Pi_05--async_fixed_delay--seed-0--93eb273b9f/`。
+
+任务在 700 个动作后自然结束但失败：`success_rate=0.0`、`score=0.0`，
+仿真时长约 29.208 秒。700 条命令全部应用、无过期；相邻命令的
+`issued_sim_ts` 间隔中位数与 P95 都为 40 ms，最小为 20 ms。
+15 次推理响应中 14 个计划被接受，每个计划裁掉 1 个前端动作点；
+最初的一个计划因 `no_future_horizon` 被拒绝。
+`verify_async_overlap.py` 证明了旧动作在新推理期间继续下发并在响应后被
+新计划替换，`replay_async_run.py` 的 packet/选帧检查也通过。
+
+三路 RoboDojo `VideoStreamWriter` 录像分别为
+`episode_0000000_cam_{head,left_wrist,right_wrist}_fail.mp4`；`ffprobe`
+核验均为 H.264、640x480、25 FPS、731 帧（约 29.24 秒），OpenCV
+可解码首末帧且画面有变化。录像未提交。与上轮 4 ms 配置的单 seed
+结果对比不能单独证明轨迹平滑度或任务成功率有改善。
