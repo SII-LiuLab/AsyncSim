@@ -16,6 +16,7 @@ from async_runtime.canonical_command import CanonicalCommand
 from async_server.protocol import Request
 from async_server.runtime import SimulatorLoop
 from async_server.server import AsyncSimServer
+from async_server.errors import UnstableLayoutError
 from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
 
@@ -151,6 +152,18 @@ class ServerDispatchTests(unittest.TestCase):
         conflicting = self.request("reset-1", "reset", {"seed": 8})
         self.assertFalse(conflicting.ok)
         self.assertEqual(conflicting.error["code"], "duplicate_request")
+
+    def test_unstable_layout_returns_error_without_dropping_session(self) -> None:
+        def fail_reset() -> None:
+            raise UnstableLayoutError("saved scene is unstable; unstable_envs=[0]")
+
+        self.simulator.runtime.add_reset_handler(fail_reset)
+        response = self.request("unstable", "reset", {"seed": 2})
+        self.assertFalse(response.ok)
+        self.assertEqual(response.error["code"], "unstable_layout")
+        self.assertEqual(response.error["type"], "UnstableLayoutError")
+        self.assertIsNone(self.session.episode_id)
+        self.assertTrue(self.request("health", "health").ok)
 
     def test_unknown_stream_and_invalid_command_return_errors(self) -> None:
         self.assertTrue(self.request("reset", "reset").ok)

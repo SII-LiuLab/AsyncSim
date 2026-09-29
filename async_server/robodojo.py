@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from async_server.errors import UnstableLayoutError
+
 
 def build_robodojo_config(
     task_name: str,
@@ -126,7 +128,10 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
                 self.scene_manager.layout_manager.set_saved_layout(env_idx, layout)
             super().reset(seed=layout_seeds, options=options)
             self.obs_manager.reset()
-            self._setup_saved_scene()
+            try:
+                self._setup_saved_scene()
+            except UnStableError as exc:
+                raise UnstableLayoutError(str(exc)) from exc
             self.robot_manager.set_origin_endpose()
             self.robot_manager.set_robot_init_state()
 

@@ -13,6 +13,7 @@ from typing import Any
 
 from async_runtime.packet import PacketValidationError
 from async_runtime.canonical_command import CanonicalCommand
+from async_server.errors import UnstableLayoutError
 from async_server.protocol import ProtocolError, Request, Response
 from async_server.runtime import EpisodeMismatchError, SimulatorLoop, SimulatorLoopError
 from async_server.session import ClientSession, DuplicateRequestError, SessionError, SessionManager
@@ -75,6 +76,8 @@ class AsyncSimServer:
             return self.error_response(request.request_id, "simulator_timeout", exc)
         except SimulatorLoopError as exc:
             return self.error_response(request.request_id, "simulator_unavailable", exc)
+        except UnstableLayoutError as exc:
+            return self.error_response(request.request_id, "unstable_layout", exc)
         except RuntimeError as exc:
             return self.error_response(request.request_id, "runtime_error", exc)
 
