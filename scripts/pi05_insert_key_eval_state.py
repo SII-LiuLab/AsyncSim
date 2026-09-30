@@ -19,8 +19,21 @@ LAYOUT_COUNT = 55
 
 
 class EvalState:
-    def __init__(self, root: Path, profile_path: Path, experiment_path: Path, layouts_root: Path):
+    def __init__(
+        self,
+        root: Path,
+        profile_path: Path,
+        experiment_path: Path,
+        layouts_root: Path,
+        *,
+        task: str = "insert_key",
+        layout_count: int = LAYOUT_COUNT,
+        target: int = TARGET,
+    ):
         self.root = root
+        self.task = task
+        self.layout_count = layout_count
+        self.target = target
         self.profile = load_profile(profile_path)
         self.profile_hash = profile_sha256(self.profile)
         self.experiment_hash = hashlib.sha256(experiment_path.read_bytes()).hexdigest()
@@ -28,8 +41,8 @@ class EvalState:
         self.layouts_root = layouts_root
         self.expected = {}
         for eval_seed in LAYOUT_SEEDS:
-            for layout_id in range(LAYOUT_COUNT):
-                plan = BenchmarkPlan("insert_key", (layout_id,), "Pi_05", CHECKPOINT, (self.condition,))
+            for layout_id in range(self.layout_count):
+                plan = BenchmarkPlan(self.task, (layout_id,), "Pi_05", CHECKPOINT, (self.condition,))
                 run_id = _run_id(plan, self.condition, layout_id, self.profile_hash)
                 self.expected[eval_seed, layout_id] = run_id
 
@@ -42,7 +55,7 @@ class EvalState:
     def validate_layouts(self) -> None:
         missing = [str(self.layouts_root / str(eval_seed) / f"insert_key_{layout_id}.json")
                    for eval_seed, layout_id in self.expected
-                   if not (self.layouts_root / str(eval_seed) / f"insert_key_{layout_id}.json").is_file()]
+                   if not (self.layouts_root / str(eval_seed) / f"{self.task}_{layout_id}.json").is_file()]
         if missing:
             raise ValueError(f"missing RoboDojo layouts: {missing[:5]}")
 
@@ -52,7 +65,7 @@ class EvalState:
         partial: list[tuple[int, int]] = []
         for eval_seed in LAYOUT_SEEDS:
             directory = self.root / f"eval_seed{eval_seed}"
-            expected_names = {self.expected[eval_seed, seed]: seed for seed in range(LAYOUT_COUNT)}
+            expected_names = {self.expected[eval_seed, seed]: seed for seed in range(self.layout_count)}
             if directory.exists():
                 for item in directory.iterdir():
                     if item.name == "_summary.json" and item.is_file():
@@ -68,7 +81,7 @@ class EvalState:
                     if (manifest.get("run_id"), manifest.get("seed"), manifest.get("task"),
                         manifest.get("policy"), manifest.get("checkpoint"), manifest.get("condition"),
                         manifest.get("profile_sha256"), (manifest.get("metadata") or {}).get("experiment_sha256")) != (
-                        item.name, layout_id, "insert_key", "Pi_05", CHECKPOINT, self.condition.name,
+                        item.name, layout_id, self.task, "Pi_05", CHECKPOINT, self.condition.name,
                         self.profile_hash, self.experiment_hash,
                     ):
                         raise ValueError(f"run does not match experiment/profile: {item}")
@@ -97,8 +110,8 @@ class EvalState:
                     skipped[eval_seed, layout_id] = record
         if completed.keys() & skipped.keys() or set(partial) & skipped.keys():
             raise ValueError("completed, partial and skipped layout records conflict")
-        if len(completed) > TARGET:
-            raise ValueError(f"found {len(completed)} complete results, target is {TARGET}")
+        if len(completed) > self.target:
+            raise ValueError(f"found {len(completed)} complete results, target is {self.target}")
         return completed, skipped, partial
 
     def archive(self, eval_seed: int, layout_id: int, reason: str) -> Path:
@@ -140,12 +153,15 @@ class EvalState:
 
     def verify(self) -> dict:
         completed, skipped, partial = self.scan()
-        if len(completed) != TARGET or partial:
-            raise ValueError(f"expected {TARGET} complete results and no partial runs; got {len(completed)}, {len(partial)}")
+        if len(completed) != self.target or partial:
+            raise ValueError(
+                f"expected {self.target} complete results and no partial runs; "
+                f"got {len(completed)}, {len(partial)}"
+            )
         counts = {str(eval_seed): sum(seed == eval_seed for seed, _ in completed) for eval_seed in LAYOUT_SEEDS}
-        summary = {"task": "insert_key", "policy": "Pi_05", "inference": "rtc",
-                   "eval_seed_layout_counts": counts, "episode_count": TARGET,
-                   "mean_success_rate": sum(completed.values()) / TARGET,
+        summary = {"task": self.task, "policy": "Pi_05", "inference": "rtc",
+                   "eval_seed_layout_counts": counts, "episode_count": self.target,
+                   "mean_success_rate": sum(completed.values()) / self.target,
                    "completed_layouts": [{"eval_seed": seed, "layout_id": layout}
                                          for seed, layout in sorted(completed)],
                    "skipped_layouts": [skipped[key] for key in sorted(skipped)]}
@@ -159,12 +175,23 @@ def main() -> int:
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--experiment", required=True, type=Path)
     parser.add_argument("--layouts-root", required=True, type=Path)
+    parser.add_argument("--task", default="insert_key")
+    parser.add_argument("--layout-count", default=LAYOUT_COUNT, type=int)
+    parser.add_argument("--target", default=TARGET, type=int)
     parser.add_argument("command", choices=("plan", "pending", "count", "prepare", "archive", "skip", "verify"))
     parser.add_argument("eval_seed", nargs="?", type=int)
     parser.add_argument("layout_id", nargs="?", type=int)
     parser.add_argument("reason", nargs="?", choices=("interrupted", "unstable_layout"))
     args = parser.parse_args()
-    state = EvalState(args.root, args.profile, args.experiment, args.layouts_root)
+    state = EvalState(
+        args.root,
+        args.profile,
+        args.experiment,
+        args.layouts_root,
+        task=args.task,
+        layout_count=args.layout_count,
+        target=args.target,
+    )
     if args.command in {"prepare", "archive", "skip"}:
         key = args.eval_seed, args.layout_id
         if key not in state.expected:
@@ -193,7 +220,7 @@ def main() -> int:
         state.validate_layouts()
         print(f"Completed: {len(completed)}/{TARGET}; skipped: {len(skipped)}; "
               f"partial to archive on resume: {len(partial)}; available: {len(state.pending())}.")
-        if len(completed) + len(state.pending()) < TARGET:
+        if len(completed) + len(state.pending()) < state.target:
             raise ValueError("not enough remaining layouts to reach 100 complete episodes")
         for eval_seed, layout_id in partial:
             print(f"  partial: eval-seed {eval_seed}, layout {layout_id}")

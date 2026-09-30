@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Run 100 complete RoboDojo fold_clothes layouts through ManiMux Pi05 + RTC.
+# Try eval-seed 0 first, then 1 and 2 for replacement layouts. Keep output
+# separate: benchmark run IDs do not encode the RoboDojo eval-seed directory.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+TASK="fold_clothes"
+EXPERIMENT="$ROOT/manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_fold_clothes_rtc.yaml"
+LOCAL="$ROOT/manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
+PROFILE="$ROOT/async_config/profiles/manimux_pi05_fixed_delay.yml"
+MODEL_PYTHON="$ROOT/manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python"
+ROBODOJO_PYTHON="/home/jw/miniconda3/envs/RoboDojo/bin/python"
+OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/pi05_fold_clothes_rtc_100}"
+RUNNER_EXTRA_PYTHONPATH="${RUNNER_EXTRA_PYTHONPATH:-/tmp/asynsim-test-deps}"
+RUNNER_PYTHONPATH="$RUNNER_EXTRA_PYTHONPATH:$ROOT/manimux:$ROOT"
+
+if [[ "$OUTPUT_ROOT" != /* ]]; then
+    OUTPUT_ROOT="$ROOT/$OUTPUT_ROOT"
+fi
+
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+preflight() {
+    [[ -x "$MODEL_PYTHON" ]] || die "missing model Python: $MODEL_PYTHON"
+    [[ -x "$ROBODOJO_PYTHON" ]] || die "missing RoboDojo Python: $ROBODOJO_PYTHON"
+    [[ -f "$EXPERIMENT" && -f "$LOCAL" && -f "$PROFILE" ]] || die "experiment, station, or profile is missing"
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" -c \
+        'import zarr, async_benchmark, manimux.runtime.asyncsim' || \
+        die "runner dependencies missing; set RUNNER_EXTRA_PYTHONPATH to a directory containing zarr"
+    PYTHONPATH="$ROOT/manimux" "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
+        --experiment "$EXPERIMENT" --local "$LOCAL" --check
+    printf 'Preflight OK: ManiMux Pi05 fold_clothes RTC configuration is valid.\n'
+}
+
+state_tool() {
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" "$ROOT/scripts/pi05_insert_key_eval_state.py" \
+        --root "$OUTPUT_ROOT" --profile "$PROFILE" --experiment "$EXPERIMENT" \
+        --layouts-root "$ROOT/RoboDojo/Assets/Eval_Layout/RoboDojo/arx_x5" \
+        --task "$TASK" --layout-count 55 --target 100 "$@"
+}
+
+port_is_open() {
+    "$ROBODOJO_PYTHON" -c '
+import socket, sys
+with socket.socket() as sock:
+    sock.settimeout(0.5)
+    sys.exit(sock.connect_ex(("127.0.0.1", int(sys.argv[1]))) != 0)
+' "$1"
+}
+
+stop_service() {
+    local pid="${1:-}" attempt
+    [[ -n "$pid" ]] || return 0
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        for ((attempt = 0; attempt < 60; attempt++)); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            printf 'Service PID %s did not exit after 60s; stopping it.\n' "$pid" >&2
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
+policy_pid=""
+sim_pid=""
+cleanup() {
+    local status=$?
+    trap - EXIT
+    stop_service "$sim_pid"
+    stop_service "$policy_pid"
+    if ((status != 0)); then
+        printf 'Run stopped (status %s). Logs: %s/logs\n' "$status" "$OUTPUT_ROOT" >&2
+    fi
+}
+
+wait_for_port() {
+    local pid="$1" port="$2" label="$3" timeout="$4" log="$5"
+    local deadline=$((SECONDS + timeout))
+    while ((SECONDS < deadline)); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            tail -n 40 "$log" >&2 || true
+            die "$label exited before listening on port $port"
+        fi
+        if port_is_open "$port"; then
+            sleep 1
+            kill -0 "$pid" 2>/dev/null || die "$label exited after binding port $port; see $log"
+            return 0
+        fi
+        sleep 2
+    done
+    tail -n 40 "$log" >&2 || true
+    die "$label did not start within ${timeout}s; see $log"
+}
+
+start_sim() {
+    local eval_seed="$1" log="$OUTPUT_ROOT/logs/sim_eval_seed$1.log"
+    printf '\nStarting eval-seed %s simulator at %s\n' "$eval_seed" "$(date -Is)" >>"$log"
+    "$ROBODOJO_PYTHON" "$ROOT/scripts/run_robodojo_async_server.py" \
+        --task-name "$TASK" --env-cfg arx_x5 --profile "$PROFILE" \
+        --eval-seed "$eval_seed" --num-envs 1 --device-id 0 \
+        --host 127.0.0.1 --port 18765 --tick-interval 0.004 \
+        --recording-root "$OUTPUT_ROOT" --headless --enable_cameras >>"$log" 2>&1 &
+    sim_pid=$!
+    printf 'Starting RoboDojo eval-seed %s (PID %s, log %s)\n' "$eval_seed" "$sim_pid" "$log"
+    wait_for_port "$sim_pid" 18765 "AsyncSim" 900 "$log"
+}
+
+run_layout() {
+    local eval_seed="$1" layout_id="$2" statuses
+    printf '\nRunning eval-seed %s layout %s\n' "$eval_seed" "$layout_id" | tee -a \
+        "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log"
+    set +e
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" "$ROOT/scripts/run_async_benchmark.py" \
+        --experiment "$EXPERIMENT" --local "$LOCAL" \
+        --task "$TASK" --policy Pi_05 --checkpoint RoboDojo-sim-arx_x5-joint-0/59999 \
+        --profile "$PROFILE" --seeds "$layout_id" \
+        --output "$OUTPUT_ROOT/eval_seed$eval_seed" \
+        2>&1 | tee -a "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log"
+    statuses=("${PIPESTATUS[@]}")
+    set -e
+    ((statuses[1] == 0)) || die "cannot save runner log for eval-seed $eval_seed"
+    return "${statuses[0]}"
+}
+
+case "${1:-}" in
+    --help|-h)
+        printf 'Usage: bash %s [--check|--plan]\n' "${BASH_SOURCE[0]}"
+        printf 'No arguments: run/resume 100 complete fold_clothes episodes.\n'
+        printf 'Optional: OUTPUT_ROOT=/path RUNNER_EXTRA_PYTHONPATH=/path\n'
+        exit 0
+        ;;
+    --check|--plan|"") ;;
+    *) die "unknown argument: $1" ;;
+esac
+
+preflight
+state_tool plan
+if [[ "${1:-}" == --check || "${1:-}" == --plan ]]; then
+    exit 0
+fi
+
+completed="$(state_tool count)"
+if ((completed == 100)); then
+    state_tool verify
+    exit 0
+fi
+pending="$(state_tool pending)"
+
+if port_is_open 18766 || port_is_open 18765; then
+    die "port 18766 or 18765 is already in use; stop existing services yourself before running"
+fi
+
+mkdir -p "$OUTPUT_ROOT/logs"
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+model_log="$OUTPUT_ROOT/logs/pi05_model.log"
+printf '\nStarting model at %s\n' "$(date -Is)" >>"$model_log"
+XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH="$ROOT/manimux" "$MODEL_PYTHON" \
+    -m manimux.servers.asyncsim_pi05 --experiment "$EXPERIMENT" --local "$LOCAL" \
+    >>"$model_log" 2>&1 &
+policy_pid=$!
+printf 'Starting ManiMux XPolicy Pi05 (PID %s, log %s)\n' "$policy_pid" "$model_log"
+wait_for_port "$policy_pid" 18766 "Pi05 model" 1200 "$model_log"
+
+active_seed=""
+while read -r eval_seed layout_id; do
+    [[ -n "$eval_seed" ]] || continue
+    ((completed < 100)) || break
+    if [[ "$active_seed" != "$eval_seed" ]]; then
+        stop_service "$sim_pid"
+        sim_pid=""
+        start_sim "$eval_seed"
+        active_seed="$eval_seed"
+    fi
+    state_tool prepare "$eval_seed" "$layout_id"
+    if run_layout "$eval_seed" "$layout_id"; then
+        ((completed += 1))
+        continue
+    else
+        status=$?
+    fi
+    ((status == 42)) || die "eval-seed $eval_seed layout $layout_id failed (status $status); no layout was skipped"
+    state_tool archive "$eval_seed" "$layout_id" unstable_layout
+    printf 'Unstable eval-seed %s layout %s; retrying in a fresh simulator.\n' "$eval_seed" "$layout_id"
+    stop_service "$sim_pid"
+    sim_pid=""
+    start_sim "$eval_seed"
+    if run_layout "$eval_seed" "$layout_id"; then
+        ((completed += 1))
+        continue
+    else
+        status=$?
+    fi
+    ((status == 42)) || die "retry for eval-seed $eval_seed layout $layout_id failed (status $status)"
+    state_tool archive "$eval_seed" "$layout_id" unstable_layout
+    state_tool skip "$eval_seed" "$layout_id"
+    printf 'Skipped unstable eval-seed %s layout %s; continuing with replacement layouts.\n' \
+        "$eval_seed" "$layout_id"
+done <<<"$pending"
+((completed == 100)) || die "only $completed complete episodes; no more unused layouts"
+stop_service "$sim_pid"
+sim_pid=""
+state_tool verify
+printf 'Results and three-camera videos: %s\n' "$OUTPUT_ROOT"

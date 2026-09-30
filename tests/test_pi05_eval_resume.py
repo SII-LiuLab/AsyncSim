@@ -24,6 +24,19 @@ class Pi05EvalResumeTests(unittest.TestCase):
         self.layouts = base / "layouts"
         self.state = EvalState(base / "results", PROFILE, self.experiment, self.layouts)
 
+    def test_supports_fold_clothes_task_layouts(self) -> None:
+        state = EvalState(
+            self.state.root,
+            PROFILE,
+            self.experiment,
+            self.layouts,
+            task="fold_clothes",
+            layout_count=55,
+            target=100,
+        )
+        self.assertEqual(state.task, "fold_clothes")
+        self.assertTrue(state.run_dir(0, 0).name.startswith("fold_clothes--Pi_05--"))
+
     def complete(self, eval_seed: int, layout_id: int, rate: float = 0.5) -> None:
         directory = self.state.run_dir(eval_seed, layout_id)
         directory.mkdir(parents=True)
