@@ -36,15 +36,32 @@ class Pi05EvalResumeTests(unittest.TestCase):
         )
         self.assertEqual(state.task, "fold_clothes")
         self.assertTrue(state.run_dir(0, 0).name.startswith("fold_clothes--Pi_05--"))
+        self.complete(0, 0, state=state)
+        partial = state.run_dir(0, 1)
+        partial.mkdir()
+        self.assertEqual(state.scan()[2], [(0, 1)])
+        archived = state.archive(0, 1, "interrupted")
+        self.assertTrue(archived.is_dir())
+        self.assertEqual(state.pending()[0], (0, 1))
 
-    def complete(self, eval_seed: int, layout_id: int, rate: float = 0.5) -> None:
-        directory = self.state.run_dir(eval_seed, layout_id)
+    def test_archives_timeout_without_skipping_layout(self) -> None:
+        run_dir = self.state.run_dir(0, 0)
+        run_dir.mkdir(parents=True)
+        archived = self.state.archive(0, 0, "request_timeout")
+        self.assertEqual(json.loads((archived / "_attempt.json").read_text())["reason"], "request_timeout")
+        self.assertEqual(self.state.pending()[0], (0, 0))
+        with self.assertRaisesRegex(ValueError, "requires two"):
+            self.state.mark_skipped(0, 0)
+
+    def complete(self, eval_seed: int, layout_id: int, rate: float = 0.5, *, state: EvalState | None = None) -> None:
+        state = state or self.state
+        directory = state.run_dir(eval_seed, layout_id)
         directory.mkdir(parents=True)
         (directory / "_manifest.json").write_text(json.dumps({
-            "run_id": directory.name, "seed": layout_id, "task": "insert_key", "policy": "Pi_05",
-            "checkpoint": "RoboDojo-sim-arx_x5-joint-0/59999", "condition": self.state.condition.name,
-            "profile_sha256": self.state.profile_hash,
-            "metadata": {"experiment_sha256": self.state.experiment_hash},
+            "run_id": directory.name, "seed": layout_id, "task": state.task, "policy": "Pi_05",
+            "checkpoint": "RoboDojo-sim-arx_x5-joint-0/59999", "condition": state.condition.name,
+            "profile_sha256": state.profile_hash,
+            "metadata": {"experiment_sha256": state.experiment_hash},
         }))
         (directory / "_result.json").write_text(json.dumps({"episode_count": 1, "success_rate": rate}))
 
@@ -116,6 +133,12 @@ class BenchmarkExitStatusTests(unittest.TestCase):
         with patch.object(run_async_benchmark, "_run", unrelated):
             with self.assertRaises(AsyncSimRemoteError):
                 run_async_benchmark.main(args)
+
+        async def timed_out(_args):
+            raise TimeoutError("timed out in 180.0s")
+
+        with patch.object(run_async_benchmark, "_run", timed_out):
+            self.assertEqual(run_async_benchmark.main(args), 43)
 
 
 if __name__ == "__main__":

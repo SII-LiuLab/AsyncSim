@@ -16,6 +16,8 @@ ROBODOJO_PYTHON="/home/jw/miniconda3/envs/RoboDojo/bin/python"
 OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/pi05_fold_clothes_rtc_100}"
 RUNNER_EXTRA_PYTHONPATH="${RUNNER_EXTRA_PYTHONPATH:-/tmp/asynsim-test-deps}"
 RUNNER_PYTHONPATH="$RUNNER_EXTRA_PYTHONPATH:$ROOT/manimux:$ROOT"
+MAX_EPISODES_PER_SIM="${MAX_EPISODES_PER_SIM:-5}"
+REQUEST_TIMEOUT_S="${REQUEST_TIMEOUT_S:-180}"
 
 if [[ "$OUTPUT_ROOT" != /* ]]; then
     OUTPUT_ROOT="$ROOT/$OUTPUT_ROOT"
@@ -27,6 +29,8 @@ die() {
 }
 
 preflight() {
+    [[ "$MAX_EPISODES_PER_SIM" =~ ^[1-9][0-9]*$ ]] || die "MAX_EPISODES_PER_SIM must be a positive integer"
+    [[ "$REQUEST_TIMEOUT_S" =~ ^[1-9][0-9]*$ ]] || die "REQUEST_TIMEOUT_S must be a positive integer"
     [[ -x "$MODEL_PYTHON" ]] || die "missing model Python: $MODEL_PYTHON"
     [[ -x "$ROBODOJO_PYTHON" ]] || die "missing RoboDojo Python: $ROBODOJO_PYTHON"
     [[ -f "$EXPERIMENT" && -f "$LOCAL" && -f "$PROFILE" ]] || die "experiment, station, or profile is missing"
@@ -124,6 +128,7 @@ run_layout() {
         --experiment "$EXPERIMENT" --local "$LOCAL" \
         --task "$TASK" --policy Pi_05 --checkpoint RoboDojo-sim-arx_x5-joint-0/59999 \
         --profile "$PROFILE" --seeds "$layout_id" \
+        --request-timeout "$REQUEST_TIMEOUT_S" \
         --output "$OUTPUT_ROOT/eval_seed$eval_seed" \
         2>&1 | tee -a "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log"
     statuses=("${PIPESTATUS[@]}")
@@ -136,7 +141,7 @@ case "${1:-}" in
     --help|-h)
         printf 'Usage: bash %s [--check|--plan]\n' "${BASH_SOURCE[0]}"
         printf 'No arguments: run/resume 100 complete fold_clothes episodes.\n'
-        printf 'Optional: OUTPUT_ROOT=/path RUNNER_EXTRA_PYTHONPATH=/path\n'
+        printf 'Optional: OUTPUT_ROOT=/path MAX_EPISODES_PER_SIM=5 REQUEST_TIMEOUT_S=180\n'
         exit 0
         ;;
     --check|--plan|"") ;;
@@ -175,35 +180,55 @@ printf 'Starting ManiMux XPolicy Pi05 (PID %s, log %s)\n' "$policy_pid" "$model_
 wait_for_port "$policy_pid" 18766 "Pi05 model" 1200 "$model_log"
 
 active_seed=""
+sim_episodes=0
 while read -r eval_seed layout_id; do
     [[ -n "$eval_seed" ]] || continue
     ((completed < 100)) || break
-    if [[ "$active_seed" != "$eval_seed" ]]; then
+    if [[ "$active_seed" != "$eval_seed" ]] || ((sim_episodes >= MAX_EPISODES_PER_SIM)); then
         stop_service "$sim_pid"
         sim_pid=""
         start_sim "$eval_seed"
         active_seed="$eval_seed"
+        sim_episodes=0
     fi
     state_tool prepare "$eval_seed" "$layout_id"
     if run_layout "$eval_seed" "$layout_id"; then
         ((completed += 1))
+        ((sim_episodes += 1))
         continue
     else
         status=$?
     fi
-    ((status == 42)) || die "eval-seed $eval_seed layout $layout_id failed (status $status); no layout was skipped"
-    state_tool archive "$eval_seed" "$layout_id" unstable_layout
-    printf 'Unstable eval-seed %s layout %s; retrying in a fresh simulator.\n' "$eval_seed" "$layout_id"
+    if ((status == 42)); then
+        failure_reason=unstable_layout
+    elif ((status == 43)); then
+        failure_reason=request_timeout
+    else
+        die "eval-seed $eval_seed layout $layout_id failed (status $status); no layout was skipped"
+    fi
+    state_tool archive "$eval_seed" "$layout_id" "$failure_reason"
+    printf '%s on eval-seed %s layout %s; retrying in a fresh simulator.\n' \
+        "$failure_reason" "$eval_seed" "$layout_id"
     stop_service "$sim_pid"
     sim_pid=""
     start_sim "$eval_seed"
+    sim_episodes=0
     if run_layout "$eval_seed" "$layout_id"; then
         ((completed += 1))
+        ((sim_episodes += 1))
         continue
     else
         status=$?
     fi
+    if ((status == 43)); then
+        state_tool archive "$eval_seed" "$layout_id" request_timeout
+        die "eval-seed $eval_seed layout $layout_id timed out twice; attempts preserved, layout NOT skipped"
+    fi
     ((status == 42)) || die "retry for eval-seed $eval_seed layout $layout_id failed (status $status)"
+    if [[ "$failure_reason" != unstable_layout ]]; then
+        state_tool archive "$eval_seed" "$layout_id" unstable_layout
+        die "eval-seed $eval_seed layout $layout_id timed out first; only one unstable attempt, layout NOT skipped"
+    fi
     state_tool archive "$eval_seed" "$layout_id" unstable_layout
     state_tool skip "$eval_seed" "$layout_id"
     printf 'Skipped unstable eval-seed %s layout %s; continuing with replacement layouts.\n' \

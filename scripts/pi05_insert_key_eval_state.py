@@ -181,7 +181,7 @@ def main() -> int:
     parser.add_argument("command", choices=("plan", "pending", "count", "prepare", "archive", "skip", "verify"))
     parser.add_argument("eval_seed", nargs="?", type=int)
     parser.add_argument("layout_id", nargs="?", type=int)
-    parser.add_argument("reason", nargs="?", choices=("interrupted", "unstable_layout"))
+    parser.add_argument("reason", nargs="?", choices=("interrupted", "unstable_layout", "request_timeout"))
     args = parser.parse_args()
     state = EvalState(
         args.root,
