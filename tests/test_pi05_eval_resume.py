@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts.pi05_insert_key_eval_state import EvalState, LAYOUT_COUNT, LAYOUT_SEEDS
-from scripts import run_async_benchmark
+from scripts import detect_gpu_render_failure, run_async_benchmark
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,11 +45,11 @@ class Pi05EvalResumeTests(unittest.TestCase):
         self.assertTrue(archived.is_dir())
         self.assertEqual(state.pending()[0], (0, 1))
 
-    def test_archives_timeout_without_skipping_layout(self) -> None:
+    def test_archives_gpu_failure_without_skipping_layout(self) -> None:
         run_dir = self.state.run_dir(0, 0)
         run_dir.mkdir(parents=True)
-        archived = self.state.archive(0, 0, "request_timeout")
-        self.assertEqual(json.loads((archived / "_attempt.json").read_text())["reason"], "request_timeout")
+        archived = self.state.archive(0, 0, "gpu_allocation_failure")
+        self.assertEqual(json.loads((archived / "_attempt.json").read_text())["reason"], "gpu_allocation_failure")
         self.assertEqual(self.state.pending()[0], (0, 0))
         with self.assertRaisesRegex(ValueError, "requires two"):
             self.state.mark_skipped(0, 0)
@@ -138,7 +139,50 @@ class BenchmarkExitStatusTests(unittest.TestCase):
             raise TimeoutError("timed out in 180.0s")
 
         with patch.object(run_async_benchmark, "_run", timed_out):
-            self.assertEqual(run_async_benchmark.main(args), 43)
+            with self.assertRaises(TimeoutError):
+                run_async_benchmark.main(args)
+
+
+class GpuFailureDetectionTests(unittest.TestCase):
+    def test_only_reads_current_simulator_log_region(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "sim.log"
+            log.write_bytes(b"Unable to allocate descriptor sets.\n")
+            offset = log.stat().st_size
+            self.assertFalse(detect_gpu_render_failure.gpu_allocation_failed(log, offset))
+            with log.open("ab") as stream:
+                stream.write(b"[gpu.foundation.plugin] Unable to allocate descriptor sets.\n")
+            self.assertTrue(detect_gpu_render_failure.gpu_allocation_failed(log, offset))
+            with patch.object(sys, "argv", ["detector", "--sim-log", str(log),
+                                            "--start-offset", str(offset), "--check-only"]):
+                self.assertEqual(detect_gpu_render_failure.main(), 0)
+            with patch.object(sys, "argv", ["detector", "--sim-log", str(log),
+                                            "--start-offset", str(log.stat().st_size), "--check-only"]):
+                self.assertEqual(detect_gpu_render_failure.main(), 1)
+
+    def test_watches_gpu_error_and_preserves_unrelated_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sim_log, runner_log = root / "sim.log", root / "runner.log"
+            sim_log.write_text("old: [gpu.foundation.plugin] Unable to allocate descriptor sets.\n")
+            offset = sim_log.stat().st_size
+            self.assertEqual(detect_gpu_render_failure.run_watched(
+                [sys.executable, "-c", "raise SystemExit(7)"], sim_log, offset, runner_log,
+            ), 7)
+            self.assertEqual(detect_gpu_render_failure.run_watched(
+                [sys.executable, "-c", "print('success')"], sim_log, offset, runner_log,
+            ), 0)
+
+            code = (
+                "from pathlib import Path; import time; "
+                f"Path({str(sim_log)!r}).open('ab').write("
+                "b'[gpu.foundation.plugin] Unable to allocate descriptor sets.\\n'); "
+                "print('waiting for simulated GPU failure'); time.sleep(10)"
+            )
+            self.assertEqual(detect_gpu_render_failure.run_watched(
+                [sys.executable, "-u", "-c", code], sim_log, offset, runner_log,
+            ), 44)
+            self.assertIn(b"waiting for simulated GPU failure", runner_log.read_bytes())
 
 
 if __name__ == "__main__":

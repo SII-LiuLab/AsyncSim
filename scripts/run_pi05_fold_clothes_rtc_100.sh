@@ -16,8 +16,6 @@ ROBODOJO_PYTHON="/home/jw/miniconda3/envs/RoboDojo/bin/python"
 OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/pi05_fold_clothes_rtc_100}"
 RUNNER_EXTRA_PYTHONPATH="${RUNNER_EXTRA_PYTHONPATH:-/tmp/asynsim-test-deps}"
 RUNNER_PYTHONPATH="$RUNNER_EXTRA_PYTHONPATH:$ROOT/manimux:$ROOT"
-MAX_EPISODES_PER_SIM="${MAX_EPISODES_PER_SIM:-5}"
-REQUEST_TIMEOUT_S="${REQUEST_TIMEOUT_S:-180}"
 
 if [[ "$OUTPUT_ROOT" != /* ]]; then
     OUTPUT_ROOT="$ROOT/$OUTPUT_ROOT"
@@ -29,8 +27,6 @@ die() {
 }
 
 preflight() {
-    [[ "$MAX_EPISODES_PER_SIM" =~ ^[1-9][0-9]*$ ]] || die "MAX_EPISODES_PER_SIM must be a positive integer"
-    [[ "$REQUEST_TIMEOUT_S" =~ ^[1-9][0-9]*$ ]] || die "REQUEST_TIMEOUT_S must be a positive integer"
     [[ -x "$MODEL_PYTHON" ]] || die "missing model Python: $MODEL_PYTHON"
     [[ -x "$ROBODOJO_PYTHON" ]] || die "missing RoboDojo Python: $ROBODOJO_PYTHON"
     [[ -f "$EXPERIMENT" && -f "$LOCAL" && -f "$PROFILE" ]] || die "experiment, station, or profile is missing"
@@ -108,6 +104,10 @@ wait_for_port() {
 
 start_sim() {
     local eval_seed="$1" log="$OUTPUT_ROOT/logs/sim_eval_seed$1.log"
+    sim_log_start_offset=0
+    if [[ -f "$log" ]]; then
+        sim_log_start_offset="$(wc -c <"$log")"
+    fi
     printf '\nStarting eval-seed %s simulator at %s\n' "$eval_seed" "$(date -Is)" >>"$log"
     "$ROBODOJO_PYTHON" "$ROOT/scripts/run_robodojo_async_server.py" \
         --task-name "$TASK" --env-cfg arx_x5 --profile "$PROFILE" \
@@ -120,28 +120,31 @@ start_sim() {
 }
 
 run_layout() {
-    local eval_seed="$1" layout_id="$2" statuses
+    local eval_seed="$1" layout_id="$2"
     printf '\nRunning eval-seed %s layout %s\n' "$eval_seed" "$layout_id" | tee -a \
         "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log"
-    set +e
-    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" "$ROOT/scripts/run_async_benchmark.py" \
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" "$ROOT/scripts/detect_gpu_render_failure.py" \
+        --sim-log "$OUTPUT_ROOT/logs/sim_eval_seed$eval_seed.log" \
+        --start-offset "$sim_log_start_offset" \
+        --runner-log "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log" -- \
+        "$ROBODOJO_PYTHON" -u "$ROOT/scripts/run_async_benchmark.py" \
         --experiment "$EXPERIMENT" --local "$LOCAL" \
         --task "$TASK" --policy Pi_05 --checkpoint RoboDojo-sim-arx_x5-joint-0/59999 \
         --profile "$PROFILE" --seeds "$layout_id" \
-        --request-timeout "$REQUEST_TIMEOUT_S" \
-        --output "$OUTPUT_ROOT/eval_seed$eval_seed" \
-        2>&1 | tee -a "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log"
-    statuses=("${PIPESTATUS[@]}")
-    set -e
-    ((statuses[1] == 0)) || die "cannot save runner log for eval-seed $eval_seed"
-    return "${statuses[0]}"
+        --output "$OUTPUT_ROOT/eval_seed$eval_seed"
+}
+
+current_sim_has_gpu_failure() {
+    "$ROBODOJO_PYTHON" "$ROOT/scripts/detect_gpu_render_failure.py" \
+        --sim-log "$OUTPUT_ROOT/logs/sim_eval_seed$active_seed.log" \
+        --start-offset "$sim_log_start_offset" --check-only
 }
 
 case "${1:-}" in
     --help|-h)
         printf 'Usage: bash %s [--check|--plan]\n' "${BASH_SOURCE[0]}"
         printf 'No arguments: run/resume 100 complete fold_clothes episodes.\n'
-        printf 'Optional: OUTPUT_ROOT=/path MAX_EPISODES_PER_SIM=5 REQUEST_TIMEOUT_S=180\n'
+        printf 'Optional: OUTPUT_ROOT=/path RUNNER_EXTRA_PYTHONPATH=/path\n'
         exit 0
         ;;
     --check|--plan|"") ;;
@@ -180,29 +183,44 @@ printf 'Starting ManiMux XPolicy Pi05 (PID %s, log %s)\n' "$policy_pid" "$model_
 wait_for_port "$policy_pid" 18766 "Pi05 model" 1200 "$model_log"
 
 active_seed=""
-sim_episodes=0
+sim_log_start_offset=0
 while read -r eval_seed layout_id; do
     [[ -n "$eval_seed" ]] || continue
     ((completed < 100)) || break
-    if [[ "$active_seed" != "$eval_seed" ]] || ((sim_episodes >= MAX_EPISODES_PER_SIM)); then
+    if [[ "$active_seed" != "$eval_seed" ]]; then
         stop_service "$sim_pid"
         sim_pid=""
         start_sim "$eval_seed"
         active_seed="$eval_seed"
-        sim_episodes=0
     fi
     state_tool prepare "$eval_seed" "$layout_id"
     if run_layout "$eval_seed" "$layout_id"; then
         ((completed += 1))
-        ((sim_episodes += 1))
+        if current_sim_has_gpu_failure; then
+            printf 'GPU allocation failed after completed layout %s; restarting simulator before next layout.\n' "$layout_id"
+            stop_service "$sim_pid"
+            sim_pid=""
+            active_seed=""
+        fi
         continue
     else
         status=$?
     fi
+    if ((status == 44)) && (( $(state_tool count) > completed )); then
+        ((completed += 1))
+        printf 'Layout %s completed before GPU failure; preserving result and restarting simulator.\n' "$layout_id"
+        stop_service "$sim_pid"
+        sim_pid=""
+        active_seed=""
+        continue
+    fi
+    if ((status != 44)) && current_sim_has_gpu_failure; then
+        status=44
+    fi
     if ((status == 42)); then
         failure_reason=unstable_layout
-    elif ((status == 43)); then
-        failure_reason=request_timeout
+    elif ((status == 44)); then
+        failure_reason=gpu_allocation_failure
     else
         die "eval-seed $eval_seed layout $layout_id failed (status $status); no layout was skipped"
     fi
@@ -212,22 +230,37 @@ while read -r eval_seed layout_id; do
     stop_service "$sim_pid"
     sim_pid=""
     start_sim "$eval_seed"
-    sim_episodes=0
     if run_layout "$eval_seed" "$layout_id"; then
         ((completed += 1))
-        ((sim_episodes += 1))
+        if current_sim_has_gpu_failure; then
+            printf 'GPU allocation failed after completed layout %s; restarting simulator before next layout.\n' "$layout_id"
+            stop_service "$sim_pid"
+            sim_pid=""
+            active_seed=""
+        fi
         continue
     else
         status=$?
     fi
-    if ((status == 43)); then
-        state_tool archive "$eval_seed" "$layout_id" request_timeout
-        die "eval-seed $eval_seed layout $layout_id timed out twice; attempts preserved, layout NOT skipped"
+    if ((status == 44)) && (( $(state_tool count) > completed )); then
+        ((completed += 1))
+        printf 'Layout %s completed before GPU failure on retry; preserving result and restarting simulator.\n' "$layout_id"
+        stop_service "$sim_pid"
+        sim_pid=""
+        active_seed=""
+        continue
+    fi
+    if ((status != 44)) && current_sim_has_gpu_failure; then
+        status=44
+    fi
+    if ((status == 44)); then
+        state_tool archive "$eval_seed" "$layout_id" gpu_allocation_failure
+        die "eval-seed $eval_seed layout $layout_id hit GPU allocation failure twice; attempts preserved, layout NOT skipped"
     fi
     ((status == 42)) || die "retry for eval-seed $eval_seed layout $layout_id failed (status $status)"
     if [[ "$failure_reason" != unstable_layout ]]; then
         state_tool archive "$eval_seed" "$layout_id" unstable_layout
-        die "eval-seed $eval_seed layout $layout_id timed out first; only one unstable attempt, layout NOT skipped"
+        die "eval-seed $eval_seed layout $layout_id had a GPU failure first; only one unstable attempt, layout NOT skipped"
     fi
     state_tool archive "$eval_seed" "$layout_id" unstable_layout
     state_tool skip "$eval_seed" "$layout_id"

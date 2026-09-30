@@ -105,9 +105,6 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(exc, AsyncSimRemoteError) and exc.code == "unstable_layout":
             print(f"ERROR: {exc}", file=sys.stderr)
             return 42
-        if isinstance(exc, TimeoutError):
-            print(f"ERROR: benchmark request timed out: {exc}", file=sys.stderr)
-            return 43
         raise
     print(json.dumps({"runs": [str(path) for path in written]}, ensure_ascii=False, indent=2))
     return 0
