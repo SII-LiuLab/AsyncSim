@@ -16,7 +16,8 @@ EXPERIMENT="$ROOT/manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_${T
 LOCAL="$ROOT/manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
 PROFILE="$ROOT/async_config/profiles/manimux_pi05_fixed_delay.yml"
 MODEL_PYTHON="$ROOT/manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python"
-ROBODOJO_PYTHON="/home/jw/miniconda3/envs/RoboDojo/bin/python"
+ROBODOJO_PYTHON="${ROBODOJO_PYTHON:-/home/jw/miniconda3/envs/RoboDojo/bin/python}"
+RUNNER_PYTHON="${RUNNER_PYTHON:-$ROOT/.venv/bin/python}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/pi05_${TASK}_rtc_100}"
 RUNNER_EXTRA_PYTHONPATH="${RUNNER_EXTRA_PYTHONPATH:-}"
 RUNNER_PYTHONPATH="$ROOT/manimux:$ROOT"
@@ -36,22 +37,23 @@ die() {
 preflight() {
     [[ -x "$MODEL_PYTHON" ]] || die "missing model Python: $MODEL_PYTHON"
     [[ -x "$ROBODOJO_PYTHON" ]] || die "missing RoboDojo Python: $ROBODOJO_PYTHON"
+    [[ -x "$RUNNER_PYTHON" ]] || die "missing runner Python: $RUNNER_PYTHON; run ./scripts/setup_pi05_eval_env.sh once"
     [[ -f "$EXPERIMENT" && -f "$LOCAL" && -f "$PROFILE" ]] || die "experiment, station, or profile is missing"
-    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" -c '
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$RUNNER_PYTHON" -c '
 import sys
 import zarr
 import async_benchmark
 import manimux.runtime.asyncsim
 from manimux.cli import load_config
 load_config(sys.argv[1], local=sys.argv[2])
-' "$EXPERIMENT" "$LOCAL" || die "runner dependencies or ManiMux experiment are invalid for $ROBODOJO_PYTHON"
+' "$EXPERIMENT" "$LOCAL" || die "runner dependencies or ManiMux experiment are invalid for $RUNNER_PYTHON; run ./scripts/setup_pi05_eval_env.sh"
     PYTHONPATH="$ROOT/manimux" "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
         --experiment "$EXPERIMENT" --local "$LOCAL" --check
     printf 'Preflight OK: ManiMux Pi05 %s RTC configuration is valid.\n' "$TASK"
 }
 
 state_tool() {
-    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" "$ROOT/scripts/pi05_insert_key_eval_state.py" \
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$RUNNER_PYTHON" "$ROOT/scripts/pi05_insert_key_eval_state.py" \
         --root "$OUTPUT_ROOT" --profile "$PROFILE" --experiment "$EXPERIMENT" \
         --layouts-root "$ROOT/RoboDojo/Assets/Eval_Layout/RoboDojo/arx_x5" \
         --task "$TASK" --layout-count 55 --target 100 "$@"
@@ -135,11 +137,11 @@ run_layout() {
     local eval_seed="$1" layout_id="$2"
     printf '\nRunning eval-seed %s layout %s\n' "$eval_seed" "$layout_id" | tee -a \
         "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log"
-    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" "$ROOT/scripts/detect_gpu_render_failure.py" \
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$RUNNER_PYTHON" "$ROOT/scripts/detect_gpu_render_failure.py" \
         --sim-log "$OUTPUT_ROOT/logs/sim_eval_seed$eval_seed.log" \
         --start-offset "$sim_log_start_offset" \
         --runner-log "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log" -- \
-        "$ROBODOJO_PYTHON" -u "$ROOT/scripts/run_async_benchmark.py" \
+        "$RUNNER_PYTHON" -u "$ROOT/scripts/run_async_benchmark.py" \
         --experiment "$EXPERIMENT" --local "$LOCAL" \
         --task "$TASK" --policy Pi_05 --checkpoint RoboDojo-sim-arx_x5-joint-0/59999 \
         --profile "$PROFILE" --seeds "$layout_id" \
@@ -147,7 +149,7 @@ run_layout() {
 }
 
 current_sim_has_gpu_failure() {
-    "$ROBODOJO_PYTHON" "$ROOT/scripts/detect_gpu_render_failure.py" \
+    "$RUNNER_PYTHON" "$ROOT/scripts/detect_gpu_render_failure.py" \
         --sim-log "$OUTPUT_ROOT/logs/sim_eval_seed$active_seed.log" \
         --start-offset "$sim_log_start_offset" --check-only
 }
@@ -156,7 +158,8 @@ case "${1:-}" in
     --help|-h)
         printf 'Usage: bash scripts/run_pi05_%s_rtc_100.sh [--check|--plan]\n' "$TASK"
         printf 'No arguments: run/resume 100 complete %s episodes.\n' "$TASK"
-        printf 'Optional: OUTPUT_ROOT=/path RUNNER_EXTRA_PYTHONPATH=/path\n'
+        printf 'Setup once: ./scripts/setup_pi05_eval_env.sh\n'
+        printf 'Optional: OUTPUT_ROOT=/path RUNNER_PYTHON=/path\n'
         exit 0
         ;;
     --check|--plan|"") ;;

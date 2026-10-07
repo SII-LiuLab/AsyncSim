@@ -9,7 +9,9 @@ dependencies = [
     "msgpack-numpy>=0.4.8,<1",
     "pydantic>=2.5,<3",
     "pyyaml>=6,<7",
-    "websockets>=14,<18",
+    "pyzmq>=26,<28",
+    "websockets>=12,<18",
+    "zarr>=2.18,<3",
 ]
 
 [dependency-groups]

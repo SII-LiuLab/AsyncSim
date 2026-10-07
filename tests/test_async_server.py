@@ -6,10 +6,12 @@ import time
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 
 from async_client import AsyncSimClient, AsyncSimRemoteError
+import async_client.client as client_module
 from async_runtime.clock import DeterministicClock
 from async_runtime.episode import AsyncEpisodeRuntime
 from async_runtime.canonical_command import CanonicalCommand
@@ -48,6 +50,22 @@ class MsgpackCodecTests(unittest.TestCase):
         self.assertIsInstance(decoded["image"], np.ndarray)
         self.assertEqual(decoded["image"].dtype, np.uint8)
         np.testing.assert_array_equal(decoded["image"], array)
+
+
+class ClientCompatibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_option_is_only_passed_when_supported(self) -> None:
+        for supports_proxy in (False, True):
+            with self.subTest(supports_proxy=supports_proxy):
+                with patch.object(client_module, "_CONNECT_SUPPORTS_PROXY", supports_proxy), patch.object(
+                    client_module, "connect", new_callable=AsyncMock,
+                ) as connect:
+                    connect.return_value.close = AsyncMock()
+                    client = AsyncSimClient("ws://127.0.0.1:8765")
+                    await client.connect()
+                    self.assertEqual("proxy" in connect.await_args.kwargs, supports_proxy)
+                    if supports_proxy:
+                        self.assertIsNone(connect.await_args.kwargs["proxy"])
+                    await client.disconnect()
 
 
 class SimulatorLoopTests(unittest.TestCase):

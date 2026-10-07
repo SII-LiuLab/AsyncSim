@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+import inspect
 import itertools
 from typing import Any
 
-from websockets.asyncio.client import ClientConnection, connect
+try:
+    from websockets.asyncio.client import ClientConnection, connect
+except ImportError:  # Isaac Sim's pinned websockets 12 uses the legacy asyncio API.
+    from websockets.legacy.client import WebSocketClientProtocol as ClientConnection, connect
 
 from async_runtime.canonical_command import CanonicalCommand
 from async_server.protocol import Request, Response
 from async_server.transport import MsgpackCodec
+
+_CONNECT_SUPPORTS_PROXY = "proxy" in inspect.signature(connect).parameters
 
 
 class AsyncSimRemoteError(RuntimeError):
@@ -46,12 +52,10 @@ class AsyncSimClient:
 
     async def connect(self) -> AsyncSimClient:
         if self._connection is None:
-            self._connection = await connect(
-                self.uri,
-                open_timeout=self.timeout_s,
-                max_size=self.max_size,
-                proxy=None,
-            )
+            options: dict[str, Any] = {"open_timeout": self.timeout_s, "max_size": self.max_size}
+            if _CONNECT_SUPPORTS_PROXY:
+                options["proxy"] = None
+            self._connection = await connect(self.uri, **options)
         return self
 
     async def request(
