@@ -53,7 +53,7 @@ class EvalState:
         return self.root / "skipped" / f"eval_seed{eval_seed}" / f"layout-{layout_id}.json"
 
     def validate_layouts(self) -> None:
-        missing = [str(self.layouts_root / str(eval_seed) / f"insert_key_{layout_id}.json")
+        missing = [str(self.layouts_root / str(eval_seed) / f"{self.task}_{layout_id}.json")
                    for eval_seed, layout_id in self.expected
                    if not (self.layouts_root / str(eval_seed) / f"{self.task}_{layout_id}.json").is_file()]
         if missing:

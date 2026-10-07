@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run 100 complete RoboDojo fold_clothes layouts through ManiMux Pi05 + RTC.
+# Run 100 complete RoboDojo layouts through ManiMux Pi05 + RTC.
 # Try eval-seed 0 first, then 1 and 2 for replacement layouts. Keep output
 # separate: benchmark run IDs do not encode the RoboDojo eval-seed directory.
 set -euo pipefail
@@ -7,15 +7,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-TASK="fold_clothes"
-EXPERIMENT="$ROOT/manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_fold_clothes_rtc.yaml"
+TASK="${TASK:-fold_clothes}"
+case "$TASK" in
+    fold_clothes|insert_tubes|build_tower) ;;
+    *) printf 'ERROR: unsupported RoboDojo task: %s\n' "$TASK" >&2; exit 1 ;;
+esac
+EXPERIMENT="$ROOT/manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_${TASK}_rtc.yaml"
 LOCAL="$ROOT/manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
 PROFILE="$ROOT/async_config/profiles/manimux_pi05_fixed_delay.yml"
 MODEL_PYTHON="$ROOT/manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python"
 ROBODOJO_PYTHON="/home/jw/miniconda3/envs/RoboDojo/bin/python"
-OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/pi05_fold_clothes_rtc_100}"
-RUNNER_EXTRA_PYTHONPATH="${RUNNER_EXTRA_PYTHONPATH:-/tmp/asynsim-test-deps}"
-RUNNER_PYTHONPATH="$RUNNER_EXTRA_PYTHONPATH:$ROOT/manimux:$ROOT"
+OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/pi05_${TASK}_rtc_100}"
+RUNNER_EXTRA_PYTHONPATH="${RUNNER_EXTRA_PYTHONPATH:-}"
+RUNNER_PYTHONPATH="$ROOT/manimux:$ROOT"
+if [[ -n "$RUNNER_EXTRA_PYTHONPATH" ]]; then
+    RUNNER_PYTHONPATH="$RUNNER_EXTRA_PYTHONPATH:$RUNNER_PYTHONPATH"
+fi
 
 if [[ "$OUTPUT_ROOT" != /* ]]; then
     OUTPUT_ROOT="$ROOT/$OUTPUT_ROOT"
@@ -30,12 +37,17 @@ preflight() {
     [[ -x "$MODEL_PYTHON" ]] || die "missing model Python: $MODEL_PYTHON"
     [[ -x "$ROBODOJO_PYTHON" ]] || die "missing RoboDojo Python: $ROBODOJO_PYTHON"
     [[ -f "$EXPERIMENT" && -f "$LOCAL" && -f "$PROFILE" ]] || die "experiment, station, or profile is missing"
-    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" -c \
-        'import zarr, async_benchmark, manimux.runtime.asyncsim' || \
-        die "runner dependencies missing; set RUNNER_EXTRA_PYTHONPATH to a directory containing zarr"
+    PYTHONPATH="$RUNNER_PYTHONPATH" "$ROBODOJO_PYTHON" -c '
+import sys
+import zarr
+import async_benchmark
+import manimux.runtime.asyncsim
+from manimux.cli import load_config
+load_config(sys.argv[1], local=sys.argv[2])
+' "$EXPERIMENT" "$LOCAL" || die "runner dependencies or ManiMux experiment are invalid for $ROBODOJO_PYTHON"
     PYTHONPATH="$ROOT/manimux" "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
         --experiment "$EXPERIMENT" --local "$LOCAL" --check
-    printf 'Preflight OK: ManiMux Pi05 fold_clothes RTC configuration is valid.\n'
+    printf 'Preflight OK: ManiMux Pi05 %s RTC configuration is valid.\n' "$TASK"
 }
 
 state_tool() {
@@ -142,8 +154,8 @@ current_sim_has_gpu_failure() {
 
 case "${1:-}" in
     --help|-h)
-        printf 'Usage: bash %s [--check|--plan]\n' "${BASH_SOURCE[0]}"
-        printf 'No arguments: run/resume 100 complete fold_clothes episodes.\n'
+        printf 'Usage: bash scripts/run_pi05_%s_rtc_100.sh [--check|--plan]\n' "$TASK"
+        printf 'No arguments: run/resume 100 complete %s episodes.\n' "$TASK"
         printf 'Optional: OUTPUT_ROOT=/path RUNNER_EXTRA_PYTHONPATH=/path\n'
         exit 0
         ;;

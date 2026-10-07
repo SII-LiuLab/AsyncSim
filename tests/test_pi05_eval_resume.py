@@ -45,6 +45,27 @@ class Pi05EvalResumeTests(unittest.TestCase):
         self.assertTrue(archived.is_dir())
         self.assertEqual(state.pending()[0], (0, 1))
 
+    def test_insert_tubes_and_build_tower_use_distinct_rtc_configs_and_layouts(self) -> None:
+        from manimux.cli import load_config
+
+        base = ROOT / "manimux/manimux/configs/experiments/asyncsim"
+        local = ROOT / "manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
+        for task, step_limit in (("insert_tubes", 500), ("build_tower", 1050)):
+            with self.subTest(task=task):
+                config = load_config(base / f"robodojo_pi05_{task}_rtc.yaml", local=local)
+                self.assertEqual(config["run"]["task"], task)
+                self.assertEqual(config["run"]["max_control_steps"], step_limit)
+                self.assertEqual(config["run"]["max_command_submissions"], step_limit * 2)
+                self.assertEqual(config["policy_server"]["task_name"], task)
+                self.assertEqual(config["policy"]["expected_backend"]["model"]["task_name"], task)
+                self.assertEqual(config["policy"]["action_dt_s"], 0.04)
+                self.assertEqual(config["inference"]["algorithm"], "rtc")
+
+                state = EvalState(self.state.root / task, PROFILE, self.experiment, self.layouts, task=task)
+                self.assertTrue(state.run_dir(0, 0).name.startswith(f"{task}--Pi_05--"))
+                with self.assertRaisesRegex(ValueError, f"{task}_0.json"):
+                    state.validate_layouts()
+
     def test_archives_gpu_failure_without_skipping_layout(self) -> None:
         run_dir = self.state.run_dir(0, 0)
         run_dir.mkdir(parents=True)
