@@ -69,6 +69,15 @@ ManiMux request/plan、AsyncSim command ack 与 RoboDojo action count。
 未终止的 episode 不会写成成功结果。通用模板仍只经过 fake policy 和真实 Isaac
 短程保位验证；下文官方 Pi_05 配方已有真实 checkpoint 的 seed 0 任务结果。
 
+## Xiaomi XR1：Hugging Face 新版 checkpoint
+
+XR1 当前使用 Hugging Face 的 30 步 checkpoint 与 fork 原版模型和 RTC 实现，
+旧版兼容代码已删除，模型侧四个文件已恢复到 fork HEAD。权重下载时已校验
+SHA256；迁移时也验证了 1,135 个张量匹配。当前依赖原版 Flash Attention 2，
+完整 GPU 前向和 rollout 尚未验证；回退前的 SDPA 验证记录保留为历史证据。
+模型运行在自己的 uv 环境，仿真运行在原有 RoboDojo 环境。环境、版本和命令见
+[XR1 部署与验证说明](XR1_ASYNCSIM_RUNBOOK.zh-CN.md)。
+
 ## 官方 Pi_05 checkpoint：ManiMux XPolicyLab 异步评测
 
 RoboDojo 的 `Pi_05/deploy.yml` 默认使用 `RoboDojo-sim-arx_x5-joint-0/59999`

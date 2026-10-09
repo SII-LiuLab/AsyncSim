@@ -12,9 +12,9 @@ case "$TASK" in
     fold_clothes|insert_tubes|build_tower) ;;
     *) printf 'ERROR: unsupported RoboDojo task: %s\n' "$TASK" >&2; exit 1 ;;
 esac
-EXPERIMENT="$ROOT/manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_${TASK}_rtc.yaml"
+EXPERIMENT="${EXPERIMENT:-$ROOT/manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_${TASK}_rtc.yaml}"
 LOCAL="$ROOT/manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
-PROFILE="$ROOT/async_config/profiles/manimux_pi05_fixed_delay.yml"
+PROFILE="${PROFILE:-$ROOT/async_config/profiles/manimux_pi05_fixed_delay.yml}"
 MODEL_PYTHON="$ROOT/manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python"
 ROBODOJO_PYTHON="${ROBODOJO_PYTHON:-/home/jw/miniconda3/envs/RoboDojo/bin/python}"
 RUNNER_PYTHON="${RUNNER_PYTHON:-$ROOT/.venv/bin/python}"
@@ -159,7 +159,7 @@ case "${1:-}" in
         printf 'Usage: bash scripts/run_pi05_%s_rtc_100.sh [--check|--plan]\n' "$TASK"
         printf 'No arguments: run/resume 100 complete %s episodes.\n' "$TASK"
         printf 'Setup once: ./scripts/setup_pi05_eval_env.sh\n'
-        printf 'Optional: OUTPUT_ROOT=/path RUNNER_PYTHON=/path\n'
+        printf 'Optional: OUTPUT_ROOT=/path RUNNER_PYTHON=/path EXPERIMENT=/path PROFILE=/path\n'
         exit 0
         ;;
     --check|--plan|"") ;;

@@ -1,0 +1,4 @@
+extends: manimux_xr1_zero_delay.yml
+name: manimux_xr1_fixed_delay
+commands:
+  apply_delay_ms: 20.0
