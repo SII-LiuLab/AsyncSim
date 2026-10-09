@@ -3,7 +3,7 @@ name = "asynsim"
 version = "0.1.0"
 description = "Asynchronous stream evaluation runtime built around RoboDojo"
 requires-python = ">=3.11"
-readme = "AGENT.md"
+readme = "README.md"
 dependencies = [
     "msgpack>=1,<2",
     "msgpack-numpy>=0.4.8,<1",
