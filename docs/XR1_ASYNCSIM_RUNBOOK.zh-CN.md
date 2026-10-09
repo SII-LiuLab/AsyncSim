@@ -61,7 +61,30 @@ export UV_PYTHON_INSTALL_DIR="$PWD/manimux/envs/xr1/python"
 bash manimux/XPolicyLab/policy/Xiaomi_Robotics_1/setup_uv_inference.sh
 ```
 
-## 启动命令
+## insert_tubes：default 串行 100 次评测
+
+从 AsyncSim 根目录执行：
+
+```bash
+bash scripts/run_xr1_insert_tubes_default_serial_100.sh
+```
+
+末尾加 `--plan` 可只检查环境、配置、布局与续跑进度。脚本自动启动并清理自己的
+模型和仿真进程，使用上表的三个独立环境。默认使用 HF 新权重、default 采样、
+serial 调度、30 步 chunk、25 Hz 控制和零注入延迟，每轮最多 500 条控制命令。
+串行推理期间不下发新命令，仿真继续保持上一目标；真实推理耗时仍然存在。
+
+配置：`manimux/manimux/configs/experiments/asyncsim/robodojo_xr1_insert_tubes_default_serial.yaml`。
+输出：`async_eval_result/xr1_insert_tubes_default_serial_zero_delay_100/`；模型、仿真和
+控制端日志在 `logs/`，各轮结果与三路相机视频按 `eval_seed*/` 分目录保存。
+完成后生成 `combined-summary.json`。可通过 `OUTPUT_ROOT=/新目录` 单独开始另一批。
+
+复用已有批量脚本：先用 eval-seed 0 的 55 个布局，再用 1、2 补足 100 个完整
+episode；任务失败计入次数。相同输出目录再次启动会校验配置与模型身份并续跑，
+中断产物会归档。布局连续两次不稳定后保留证据并换布局，其他错误不会静默跳过。
+已有批次运行时不要同时启动第二份。
+
+## insert_key RTC 手动启动命令
 
 以下三个终端均从 `/home/jw/Documents/AsyncSim` 执行。18765/18766 端口及 GPU
 需要可用；已有 Pi_05 批量评测运行时，先让其结束。
@@ -116,7 +139,11 @@ PYTHONPATH=manimux manimux/envs/arx_x5/.venv/bin/python scripts/run_async_benchm
 回退后运行原生动作、RTC 引导、缓存 reset 和 X5 条件转换测试。
 这 9 项测试均通过；Flash Attention 2.8.3 已在模型自己的 uv 环境安装，并在
 RTX 5090 上通过小张量前向、反向及与 PyTorch 数学实现的输出对比。
-完整原版模型的 GPU 前向与 rollout 尚未验证。
+随后已使用原版 Flash Attention 2 完成新版 HF 模型的 GPU 推理及 `insert_tubes`
+真实闭环。2026-10-09 的 default 串行复跑共应用 500 条命令，16 次推理，
+没有推理期间下发命令或 chunk 重叠，命令拒绝/过期均为 0；任务得分 0，未成功插管。
+三路视频均可解码。证据：
+`async_eval_result/xr1_insert_tubes_default_serial_zero_delay_20261009_run2/RESULT.zh-CN.md`。
 
 历史目录 `async_eval_result/xr1_zero_delay_uv/` 是之前使用 ModelScope 旧版的
 rollout，不能作为当前 HF 新版的任务成功率或 RTC 推理证据。

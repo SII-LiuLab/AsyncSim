@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Track completed layouts and preserved failures for the Pi05 RTC 100-run."""
+"""记录批量评测的完整布局与失败归档，默认沿用 Pi05 RTC 配置。"""
 
 from __future__ import annotations
 
@@ -29,11 +29,19 @@ class EvalState:
         task: str = "insert_key",
         layout_count: int = LAYOUT_COUNT,
         target: int = TARGET,
+        policy: str = "Pi_05",
+        checkpoint: str = CHECKPOINT,
+        inference: str = "rtc",
+        inference_schedule: str = "deadline",
     ):
         self.root = root
         self.task = task
         self.layout_count = layout_count
         self.target = target
+        self.policy = policy
+        self.checkpoint = checkpoint
+        self.inference = inference
+        self.inference_schedule = inference_schedule
         self.profile = load_profile(profile_path)
         self.profile_hash = profile_sha256(self.profile)
         self.experiment_hash = hashlib.sha256(experiment_path.read_bytes()).hexdigest()
@@ -42,7 +50,7 @@ class EvalState:
         self.expected = {}
         for eval_seed in LAYOUT_SEEDS:
             for layout_id in range(self.layout_count):
-                plan = BenchmarkPlan(self.task, (layout_id,), "Pi_05", CHECKPOINT, (self.condition,))
+                plan = BenchmarkPlan(self.task, (layout_id,), self.policy, self.checkpoint, (self.condition,))
                 run_id = _run_id(plan, self.condition, layout_id, self.profile_hash)
                 self.expected[eval_seed, layout_id] = run_id
 
@@ -81,7 +89,7 @@ class EvalState:
                     if (manifest.get("run_id"), manifest.get("seed"), manifest.get("task"),
                         manifest.get("policy"), manifest.get("checkpoint"), manifest.get("condition"),
                         manifest.get("profile_sha256"), (manifest.get("metadata") or {}).get("experiment_sha256")) != (
-                        item.name, layout_id, self.task, "Pi_05", CHECKPOINT, self.condition.name,
+                        item.name, layout_id, self.task, self.policy, self.checkpoint, self.condition.name,
                         self.profile_hash, self.experiment_hash,
                     ):
                         raise ValueError(f"run does not match experiment/profile: {item}")
@@ -159,7 +167,9 @@ class EvalState:
                 f"got {len(completed)}, {len(partial)}"
             )
         counts = {str(eval_seed): sum(seed == eval_seed for seed, _ in completed) for eval_seed in LAYOUT_SEEDS}
-        summary = {"task": self.task, "policy": "Pi_05", "inference": "rtc",
+        summary = {"task": self.task, "policy": self.policy, "checkpoint": self.checkpoint,
+                   "inference": self.inference, "inference_schedule": self.inference_schedule,
+                   "profile_sha256": self.profile_hash, "experiment_sha256": self.experiment_hash,
                    "eval_seed_layout_counts": counts, "episode_count": self.target,
                    "mean_success_rate": sum(completed.values()) / self.target,
                    "completed_layouts": [{"eval_seed": seed, "layout_id": layout}
@@ -178,6 +188,10 @@ def main() -> int:
     parser.add_argument("--task", default="insert_key")
     parser.add_argument("--layout-count", default=LAYOUT_COUNT, type=int)
     parser.add_argument("--target", default=TARGET, type=int)
+    parser.add_argument("--policy", default="Pi_05")
+    parser.add_argument("--checkpoint", default=CHECKPOINT)
+    parser.add_argument("--inference", default="rtc")
+    parser.add_argument("--inference-schedule", default="deadline")
     parser.add_argument("command", choices=("plan", "pending", "count", "prepare", "archive", "skip", "verify"))
     parser.add_argument("eval_seed", nargs="?", type=int)
     parser.add_argument("layout_id", nargs="?", type=int)
@@ -191,6 +205,10 @@ def main() -> int:
         task=args.task,
         layout_count=args.layout_count,
         target=args.target,
+        policy=args.policy,
+        checkpoint=args.checkpoint,
+        inference=args.inference,
+        inference_schedule=args.inference_schedule,
     )
     if args.command in {"prepare", "archive", "skip"}:
         key = args.eval_seed, args.layout_id
@@ -218,7 +236,7 @@ def main() -> int:
             print(eval_seed, layout_id)
     else:
         state.validate_layouts()
-        print(f"Completed: {len(completed)}/{TARGET}; skipped: {len(skipped)}; "
+        print(f"Completed: {len(completed)}/{state.target}; skipped: {len(skipped)}; "
               f"partial to archive on resume: {len(partial)}; available: {len(state.pending())}.")
         if len(completed) + len(state.pending()) < state.target:
             raise ValueError("not enough remaining layouts to reach 100 complete episodes")

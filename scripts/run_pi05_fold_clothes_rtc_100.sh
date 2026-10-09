@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run 100 complete RoboDojo layouts through ManiMux Pi05 + RTC.
+# 复用同一评测循环运行 100 个完整布局；默认 Pi05 RTC，其他入口通过环境变量配置。
 # Try eval-seed 0 first, then 1 and 2 for replacement layouts. Keep output
 # separate: benchmark run IDs do not encode the RoboDojo eval-seed directory.
 set -euo pipefail
@@ -13,9 +13,16 @@ case "$TASK" in
     *) printf 'ERROR: unsupported RoboDojo task: %s\n' "$TASK" >&2; exit 1 ;;
 esac
 EXPERIMENT="${EXPERIMENT:-$ROOT/manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_${TASK}_rtc.yaml}"
-LOCAL="$ROOT/manimux/manimux/configs/local/asyncsim_pi05.example.yaml"
+LOCAL="${LOCAL:-$ROOT/manimux/manimux/configs/local/asyncsim_pi05.example.yaml}"
 PROFILE="${PROFILE:-$ROOT/async_config/profiles/manimux_pi05_fixed_delay.yml}"
-MODEL_PYTHON="$ROOT/manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python"
+MODEL_PYTHON="${MODEL_PYTHON:-$ROOT/manimux/XPolicyLab/policy/Pi_05/openpi/.venv/bin/python}"
+POLICY_NAME="${POLICY_NAME:-Pi_05}"
+CHECKPOINT="${CHECKPOINT:-RoboDojo-sim-arx_x5-joint-0/59999}"
+MODEL_SERVER_MODULE="${MODEL_SERVER_MODULE:-manimux.servers.asyncsim_pi05}"
+MODEL_LOG_NAME="${MODEL_LOG_NAME:-pi05_model.log}"
+INFERENCE_MODE="${INFERENCE_MODE:-rtc}"
+INFERENCE_SCHEDULE="${INFERENCE_SCHEDULE:-deadline}"
+EPISODE_TIMEOUT_S="${EPISODE_TIMEOUT_S:-3600}"
 ROBODOJO_PYTHON="${ROBODOJO_PYTHON:-/home/jw/miniconda3/envs/RoboDojo/bin/python}"
 RUNNER_PYTHON="${RUNNER_PYTHON:-$ROOT/.venv/bin/python}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/pi05_${TASK}_rtc_100}"
@@ -47,16 +54,18 @@ import manimux.runtime.asyncsim
 from manimux.cli import load_config
 load_config(sys.argv[1], local=sys.argv[2])
 ' "$EXPERIMENT" "$LOCAL" || die "runner dependencies or ManiMux experiment are invalid for $RUNNER_PYTHON; run ./scripts/setup_pi05_eval_env.sh"
-    PYTHONPATH="$ROOT/manimux" "$MODEL_PYTHON" -m manimux.servers.asyncsim_pi05 \
+    PYTHONPATH="$ROOT/manimux" "$MODEL_PYTHON" -m "$MODEL_SERVER_MODULE" \
         --experiment "$EXPERIMENT" --local "$LOCAL" --check
-    printf 'Preflight OK: ManiMux Pi05 %s RTC configuration is valid.\n' "$TASK"
+    printf 'Preflight OK: %s %s (%s, %s).\n' "$POLICY_NAME" "$TASK" "$INFERENCE_MODE" "$INFERENCE_SCHEDULE"
 }
 
 state_tool() {
     PYTHONPATH="$RUNNER_PYTHONPATH" "$RUNNER_PYTHON" "$ROOT/scripts/pi05_insert_key_eval_state.py" \
         --root "$OUTPUT_ROOT" --profile "$PROFILE" --experiment "$EXPERIMENT" \
         --layouts-root "$ROOT/RoboDojo/Assets/Eval_Layout/RoboDojo/arx_x5" \
-        --task "$TASK" --layout-count 55 --target 100 "$@"
+        --task "$TASK" --policy "$POLICY_NAME" --checkpoint "$CHECKPOINT" \
+        --inference "$INFERENCE_MODE" --inference-schedule "$INFERENCE_SCHEDULE" \
+        --layout-count 55 --target 100 "$@"
 }
 
 port_is_open() {
@@ -143,8 +152,9 @@ run_layout() {
         --runner-log "$OUTPUT_ROOT/logs/runner_eval_seed$eval_seed.log" -- \
         "$RUNNER_PYTHON" -u "$ROOT/scripts/run_async_benchmark.py" \
         --experiment "$EXPERIMENT" --local "$LOCAL" \
-        --task "$TASK" --policy Pi_05 --checkpoint RoboDojo-sim-arx_x5-joint-0/59999 \
+        --task "$TASK" --policy "$POLICY_NAME" --checkpoint "$CHECKPOINT" \
         --profile "$PROFILE" --seeds "$layout_id" \
+        --timeout "$EPISODE_TIMEOUT_S" \
         --output "$OUTPUT_ROOT/eval_seed$eval_seed"
 }
 
@@ -156,9 +166,11 @@ current_sim_has_gpu_failure() {
 
 case "${1:-}" in
     --help|-h)
-        printf 'Usage: bash scripts/run_pi05_%s_rtc_100.sh [--check|--plan]\n' "$TASK"
+        printf 'Usage: bash %s [--check|--plan]\n' "${LAUNCHER_NAME:-scripts/run_pi05_${TASK}_rtc_100.sh}"
         printf 'No arguments: run/resume 100 complete %s episodes.\n' "$TASK"
-        printf 'Setup once: ./scripts/setup_pi05_eval_env.sh\n'
+        if [[ "$POLICY_NAME" == Pi_05 ]]; then
+            printf 'Setup once: ./scripts/setup_pi05_eval_env.sh\n'
+        fi
         printf 'Optional: OUTPUT_ROOT=/path RUNNER_PYTHON=/path EXPERIMENT=/path PROFILE=/path\n'
         exit 0
         ;;
@@ -188,14 +200,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-model_log="$OUTPUT_ROOT/logs/pi05_model.log"
+model_log="$OUTPUT_ROOT/logs/$MODEL_LOG_NAME"
 printf '\nStarting model at %s\n' "$(date -Is)" >>"$model_log"
 XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH="$ROOT/manimux" "$MODEL_PYTHON" \
-    -m manimux.servers.asyncsim_pi05 --experiment "$EXPERIMENT" --local "$LOCAL" \
+    -m "$MODEL_SERVER_MODULE" --experiment "$EXPERIMENT" --local "$LOCAL" \
     >>"$model_log" 2>&1 &
 policy_pid=$!
-printf 'Starting ManiMux XPolicy Pi05 (PID %s, log %s)\n' "$policy_pid" "$model_log"
-wait_for_port "$policy_pid" 18766 "Pi05 model" 1200 "$model_log"
+printf 'Starting ManiMux XPolicy %s (PID %s, log %s)\n' "$POLICY_NAME" "$policy_pid" "$model_log"
+wait_for_port "$policy_pid" 18766 "$POLICY_NAME model" 1200 "$model_log"
 
 active_seed=""
 sim_log_start_offset=0

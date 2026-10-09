@@ -75,13 +75,62 @@ class Pi05EvalResumeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires two"):
             self.state.mark_skipped(0, 0)
 
+    def test_xr1_resumes_and_rejects_mixed_model_or_experiment_results(self) -> None:
+        state = EvalState(
+            self.state.root, ROOT / "async_config/profiles/manimux_xr1_zero_delay.yml",
+            self.experiment, self.layouts, task="insert_tubes", target=2,
+            policy="Xiaomi_Robotics_1", checkpoint="HF-RoboDojo-sim-arx_x5-ee-0-35efbc7",
+            inference="default", inference_schedule="serial",
+        )
+        self.complete(0, 0, 0.0, state=state)
+        self.assertEqual(state.pending()[0], (0, 1))
+        self.complete(0, 1, 1.0, state=state)
+        summary = state.verify()
+        self.assertEqual(summary["policy"], "Xiaomi_Robotics_1")
+        self.assertEqual(summary["checkpoint"], state.checkpoint)
+        self.assertEqual((summary["inference"], summary["inference_schedule"]), ("default", "serial"))
+        self.assertEqual(summary["mean_success_rate"], 0.5)
+        manifest = state.run_dir(0, 0) / "_manifest.json"
+        original = manifest.read_text()
+        for field in ("policy", "checkpoint", "experiment_sha256"):
+            with self.subTest(field=field):
+                payload = json.loads(original)
+                target = payload["metadata"] if field == "experiment_sha256" else payload
+                target[field] = "wrong"
+                manifest.write_text(json.dumps(payload))
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    state.scan()
+                manifest.write_text(original)
+
+    def test_xr1_serial_config_matches_backend_and_zero_delay_profile(self) -> None:
+        from manimux.cli import load_config
+
+        config = load_config(
+            ROOT / "manimux/manimux/configs/experiments/asyncsim/robodojo_xr1_insert_tubes_default_serial.yaml",
+            local=ROOT / "manimux/manimux/configs/local/asyncsim_xr1.example.yaml",
+        )
+        self.assertEqual(config["policy"]["expected_backend"]["model"]["task_name"], "insert_tubes")
+        self.assertEqual(config["inference"]["algorithm"], "manimux")
+        self.assertEqual(config["inference"]["inference_schedule"], "serial")
+        self.assertEqual(config["inference"]["max_chunk_policy_steps"], 30)
+        self.assertEqual(config["policy"]["action_dt_s"], 0.04)
+        self.assertEqual(config["run"]["max_control_steps"], 500)
+        from async_benchmark import load_profile
+
+        profile = load_profile(ROOT / "async_config/profiles/manimux_xr1_zero_delay.yml")
+        self.assertEqual(profile.commands.apply_delay_ms, 0)
+        for stream in profile.streams.values():
+            self.assertEqual(stream.latency_ms, 0)
+            self.assertEqual(stream.jitter_ms, 0)
+            self.assertEqual(stream.drop_prob, 0)
+
     def complete(self, eval_seed: int, layout_id: int, rate: float = 0.5, *, state: EvalState | None = None) -> None:
         state = state or self.state
         directory = state.run_dir(eval_seed, layout_id)
         directory.mkdir(parents=True)
         (directory / "_manifest.json").write_text(json.dumps({
-            "run_id": directory.name, "seed": layout_id, "task": state.task, "policy": "Pi_05",
-            "checkpoint": "RoboDojo-sim-arx_x5-joint-0/59999", "condition": state.condition.name,
+            "run_id": directory.name, "seed": layout_id, "task": state.task, "policy": state.policy,
+            "checkpoint": state.checkpoint, "condition": state.condition.name,
             "profile_sha256": state.profile_hash,
             "metadata": {"experiment_sha256": state.experiment_hash},
         }))
