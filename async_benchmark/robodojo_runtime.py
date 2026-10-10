@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from async_benchmark.profile_loader import AsyncProfile
@@ -58,8 +59,18 @@ def build_robodojo_runtime(
     )
     runtime = profile.create_runtime({stream: sensors.capture for stream in profile.streams})
     task = TaskAdapter(env)
-    def action_complete(indices: tuple[int, ...]) -> None:
-        status = task.action_applied(indices)
+    control_hz = float(obs_manager.collect_freq)
+    if not math.isfinite(control_hz) or control_hz <= 0:
+        raise ValueError("RoboDojo observation/control frequency must be finite and positive")
+    control_dt_s = 1.0 / control_hz
+    physics_per_control = control_dt_s / runtime.physics_dt
+    if not math.isfinite(physics_per_control) or not math.isclose(
+        physics_per_control, round(physics_per_control), abs_tol=1e-9,
+    ) or physics_per_control < 1:
+        raise ValueError("RoboDojo control period must be an integer number of physics ticks")
+
+    def control_step_complete(indices: tuple[int, ...]) -> None:
+        status = task.control_step_complete(indices)
         if status.done and all(status.done) and runtime.state in {EpisodeState.RUNNING, EpisodeState.SAFE_HOLD}:
             runtime.mark_done(all(status.success))
 
@@ -67,7 +78,8 @@ def build_robodojo_runtime(
         env,
         env_idx_list=env_idx_list,
         meta_control_factory=meta_control_factory,
-        on_action_complete=action_complete,
+        on_control_step=control_step_complete,
+        control_dt_s=control_dt_s,
         canonical_mapper=mapper,
     )
     actions.bind(runtime)
@@ -85,6 +97,8 @@ def build_robodojo_runtime(
     def result() -> dict[str, Any]:
         status = task.status()
         result = _task_result(status, task.result())
+        result["evaluation_dt_s"] = control_dt_s
+        result["evaluation_steps"] = sum(status.action_count)
         if runtime.state in {EpisodeState.SUCCEEDED, EpisodeState.FAILED, EpisodeState.FINISHED}:
             result["videos"] = recorder.finish(all(status.success))
         return result

@@ -47,6 +47,7 @@ class AsyncSimRuntimeBenchmarkExecutor:
             raise ValueError("benchmark task does not match ManiMux experiment run.task")
         options = self.config["robot"]["options"]
         required = {options.get("state_stream", "proprio.joint_state")}
+        required.update(self.config["run"].get("observation_streams", []))
         for sensor in self.config["sensors"]:
             required.update(sensor["options"]["streams"].values())
         instruction_stream = self.config["run"].get("instruction_stream")
@@ -99,6 +100,7 @@ class AsyncSimRuntimeBenchmarkExecutor:
             sim_real_time_factor=sim_ts / max(run["wall_elapsed_s"], 1e-12),
             episode_count=int(result.get("episode_count", 1)),
             termination_reason=str(raw["state"]),
-            extra={"details": result.get("details", {}), "manimux_session_id": run["session_id"]},
+            extra={"details": result.get("details", {}), "manimux_session_id": run["session_id"],
+                   **{key: result[key] for key in ("evaluation_dt_s", "evaluation_steps") if key in result}},
             runtime_metrics=run["asyncsim_metrics"], audit=audit, packets=run["packets"],
         )

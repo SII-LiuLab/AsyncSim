@@ -71,11 +71,11 @@ bash scripts/run_xr1_insert_tubes_default_serial_100.sh
 
 末尾加 `--plan` 可只检查环境、配置、布局与续跑进度。脚本自动启动并清理自己的
 模型和仿真进程，使用上表的三个独立环境。默认使用 HF 新权重、default 采样、
-serial 调度、30 步 chunk、25 Hz 控制和零注入延迟，每轮最多 500 条控制命令。
+serial 调度、30 步 chunk、25 Hz 控制和零注入延迟，每轮最多 500 个评测步。
 串行推理期间不下发新命令，仿真继续保持上一目标；真实推理耗时仍然存在。
 
 配置：`manimux/manimux/configs/experiments/asyncsim/robodojo_xr1_insert_tubes_default_serial.yaml`。
-输出：`async_eval_result/xr1_insert_tubes_default_serial_zero_delay_100/`；模型、仿真和
+输出：`async_eval_result/xr1_insert_tubes_default_serial_aligned_zero_delay_100/`；模型、仿真和
 控制端日志在 `logs/`，各轮结果与三路相机视频按 `eval_seed*/` 分目录保存。
 完成后生成 `combined-summary.json`。可通过 `OUTPUT_ROOT=/新目录` 单独开始另一批。
 
@@ -83,6 +83,33 @@ serial 调度、30 步 chunk、25 Hz 控制和零注入延迟，每轮最多 500
 episode；任务失败计入次数。相同输出目录再次启动会校验配置与模型身份并续跑，
 中断产物会归档。布局连续两次不稳定后保留证据并换布局，其他错误不会静默跳过。
 已有批次运行时不要同时启动第二份。
+
+## 仿真时钟、计步和夹爪语义
+
+评测步按 RoboDojo 原控制周期计数，与收到多少命令无关：物理步为 4 ms，
+每完成 10 个物理步计一个 40 ms 评测步，再更新 reward 和 success。
+因此 `insert_tubes` 的 500 步上限是 reset/初始化完成后的 20 秒仿真时间；
+推理等待、重复目标和 `safe_hold` 也消耗该时间。`action_count` 为兼容既有结果格式
+保留，含义是评测步；`extra.evaluation_steps` 和 `extra.evaluation_dt_s` 显式记录该语义。
+实际命令提交/应用数量和物理 tick 数分别在 `_async_metrics.json` 的
+`commands` 与 `ticks` 中记录。
+
+ManiMux 的时间线及控制提交都使用仿真时钟，同一 40 ms 时隙最多提交一次。
+墙钟只用于轮询和实际超时；漏掉的时隙跳过并记录 `control_periods_skipped`，
+不会补发一串历史命令。policy worker 在 episode reset 前完成连接和准备。
+`max_command_submissions=1000` 是单独的命令保护上限，不是任务计步依据。
+
+XR1 的模型输入和夹爪增量锚点采用原始 `proprio.joint_state` 中有效的夹爪
+控制目标，手臂 FK 仍采用实测关节。该原始流与 canonical 流均为 250 Hz，
+从同一次原子快照读取。canonical 流继续保留真实夹爪反馈，供执行器和安全检查使用；
+不以最后发送、但可能尚未生效的 ManiMux 命令替代观测。模型输入与实测关节、
+原始流帧号和采集时间在 `_audit.json` 的 `inference_submitted` 事件中记录。
+
+旧目录 `xr1_insert_tubes_default_serial_zero_delay_100` 完成了 49/100，布局 49
+因 `safe_hold` 中止。旧计步依赖新命令，仿真时长不足以作为当前固定周期评测的对照，
+新脚本默认使用新目录；profile/experiment 的哈希变化也会拒绝向旧结果续写。
+本次修复不改变 IK 或 RoboDojo 的成功条件。异步时间线与原同步评测的控制插值
+仍有差异，因此正确计时及夹爪语义不等同于插管任务成功。
 
 ## insert_key RTC 手动启动命令
 
@@ -144,6 +171,18 @@ RTX 5090 上通过小张量前向、反向及与 PyTorch 数学实现的输出�
 没有推理期间下发命令或 chunk 重叠，命令拒绝/过期均为 0；任务得分 0，未成功插管。
 三路视频均可解码。证据：
 `async_eval_result/xr1_insert_tubes_default_serial_zero_delay_20261009_run2/RESULT.zh-CN.md`。
+
+计步与夹爪修复后的独立单次验证：
+`async_eval_result/xr1_insert_tubes_aligned_single_final_20261009/RESULT.zh-CN.md`。
+eval-seed 0 / 布局 0，default + serial，零注入延迟。500 个评测步对应 5000 个
+物理步及 20 秒仿真时间；实际提交/应用 456 条命令，16 个计划全部接受，
+没有重复控制时隙、推理期间下发、命令拒绝或过期。命令间隔中位数 40 ms，
+范围 20–124 ms，反映真实 RPC/调度及串行推理等待，不代表无计算耗时或严格无抖动。
+得分 20，未成功插管。三路视频各 501 帧、640×480、25 fps，完整解码通过。
+运行时图像与策略采样仍存在实际时间差；不能把本轮结论扩展成插值已完全对齐或抓持问题已消失。
+
+回归：控制端 uv 环境 136 项通过、2 项条件跳过；需要 matplotlib 的绘图测试
+另用 RoboDojo 环境验证，4 项通过。旧 49 轮批次没有续跑，新单次结果单独保留。
 
 历史目录 `async_eval_result/xr1_zero_delay_uv/` 是之前使用 ModelScope 旧版的
 rollout，不能作为当前 HF 新版的任务成功率或 RTC 推理证据。

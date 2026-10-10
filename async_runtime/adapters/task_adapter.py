@@ -61,8 +61,8 @@ class TaskAdapter:
             configure_score()
         return self.status()
 
-    def action_applied(self, env_idx_list: list[int] | tuple[int, ...] | None = None) -> TaskStatus:
-        """在新策略动作生效后推进一次任务判定。"""
+    def control_step_complete(self, env_idx_list: list[int] | tuple[int, ...] | None = None) -> TaskStatus:
+        """固定仿真控制周期完成后计步并判定；保持目标也消耗评测时间。"""
         if env_idx_list is None:
             env_idx_list = tuple(index for index in range(self.num_envs) if not self._done[index])
         indices = self._env_indices(env_idx_list)

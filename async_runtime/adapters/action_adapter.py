@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+import math
 from typing import Any
 
 from async_runtime.adapters.canonical_joint_mapper import CanonicalJointMapper
@@ -23,6 +24,8 @@ class ActionAdapter:
         env_idx_list: Sequence[int] | None = None,
         meta_control_factory: MetaControlFactory | None = None,
         on_action_complete: ActionCompleteHandler | None = None,
+        on_control_step: ActionCompleteHandler | None = None,
+        control_dt_s: float | None = None,
         canonical_mapper: CanonicalJointMapper,
     ):
         self.env = env
@@ -38,6 +41,13 @@ class ActionAdapter:
         if on_action_complete is not None and not callable(on_action_complete):
             raise TypeError("on_action_complete must be callable or None")
         self.on_action_complete = on_action_complete
+        if on_control_step is not None and (not callable(on_control_step) or control_dt_s is None):
+            raise ValueError("on_control_step requires a callback and control_dt_s")
+        if control_dt_s is not None and (not math.isfinite(control_dt_s) or control_dt_s <= 0):
+            raise ValueError("control_dt_s must be finite and positive")
+        self.on_control_step = on_control_step
+        self._control_dt_ns = None if control_dt_s is None else round(control_dt_s * 1e9)
+        self._control_elapsed_ns = 0
         if canonical_mapper is None:
             raise ValueError("canonical_mapper is required")
         self.canonical_mapper = canonical_mapper
@@ -53,7 +63,7 @@ class ActionAdapter:
 
     def advance(self, sim_ts: float, dt: float) -> None:
         """Apply the current target and always advance physics once."""
-        del sim_ts, dt
+        del sim_ts
         target = self._canonical_target
         if target is not None:
             meta_controls: list[Any] = [[] for _ in range(self.num_envs)]
@@ -67,9 +77,16 @@ class ActionAdapter:
             self._canonical_fresh = False
             if self.on_action_complete is not None:
                 self.on_action_complete((self.env_idx,))
+        if self._control_dt_ns is not None:
+            self._control_elapsed_ns += round(dt * 1e9)
+            if self._control_elapsed_ns >= self._control_dt_ns:
+                self._control_elapsed_ns -= self._control_dt_ns
+                if self.on_control_step is not None:
+                    self.on_control_step((self.env_idx,))
 
     def reset(self) -> None:
         self.release_command()
+        self._control_elapsed_ns = 0
 
     def bind(self, runtime: Any) -> None:
         """Bind canonical commands, physics and reset to the episode runtime."""

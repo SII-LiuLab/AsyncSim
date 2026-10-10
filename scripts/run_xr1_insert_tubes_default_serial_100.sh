@@ -16,7 +16,7 @@ export LOCAL="${LOCAL:-$ROOT/manimux/manimux/configs/local/asyncsim_xr1.example.
 export PROFILE="${PROFILE:-$ROOT/async_config/profiles/manimux_xr1_zero_delay.yml}"
 export MODEL_PYTHON="${MODEL_PYTHON:-$ROOT/manimux/envs/xr1/.venv/bin/python}"
 export RUNNER_PYTHON="${RUNNER_PYTHON:-$ROOT/manimux/envs/arx_x5/.venv/bin/python}"
-export OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/xr1_insert_tubes_default_serial_zero_delay_100}"
+export OUTPUT_ROOT="${OUTPUT_ROOT:-$ROOT/async_eval_result/xr1_insert_tubes_default_serial_aligned_zero_delay_100}"
 export EPISODE_TIMEOUT_S="${EPISODE_TIMEOUT_S:-900}"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 

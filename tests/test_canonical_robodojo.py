@@ -131,10 +131,10 @@ class CanonicalRoboDojoTests(unittest.TestCase):
         self.assertAlmostEqual(runtime.command_delay_s, 0.02)
         self.assertTrue(all(model.latency_s == 0.0 for model in runtime._latency_models.values()))
 
-    def test_factory_reset_physics_reward_and_result(self) -> None:
+    def make_bundle(self, *, step_limit=5, success_after=1):
         env = make_env()
-        env.reward_manager = FakeRewardManager(success_after=1)
-        env.step_lim = 5
+        env.reward_manager = FakeRewardManager(success_after=success_after)
+        env.step_lim = step_limit
         env.take_action_cnt = [0]
         env.success = [True]
         env.end_flag = [False]
@@ -161,6 +161,10 @@ class CanonicalRoboDojoTests(unittest.TestCase):
         bundle = build_robodojo_runtime(
             env, load_profile(source), meta_control_factory=FakeMetaControl,
         )
+        return env, bundle
+
+    def test_factory_reset_physics_reward_and_result(self) -> None:
+        env, bundle = self.make_bundle()
         runtime = bundle.runtime
         runtime.reset(episode_id="episode-1")
         runtime.tick()
@@ -168,13 +172,57 @@ class CanonicalRoboDojoTests(unittest.TestCase):
             "proprio.canonical_joint_state"
         ]["packet"]["payload"][0]["left_arm"], [0.0] * 7)
         self.assertTrue(runtime.submit_command(make_command(1))["accepted"])
-        for _ in range(3):
+        for _ in range(8):
             runtime.tick()
+        self.assertEqual(env.take_action_cnt, [0])
+        self.assertEqual(env.reward_manager.steps, 0)
+        runtime.tick()
+        self.assertEqual(env.physics_steps, 10)
         self.assertEqual(runtime.state, EpisodeState.SUCCEEDED)
         self.assertEqual(env.take_action_cnt, [1])
         self.assertEqual(runtime.result()["result"]["action_count"], 1)
         self.assertEqual(runtime.metrics()["commands"]["last_applied"]["plan_id"], "plan-1")
         self.assertEqual(runtime.metrics()["commands"]["last_applied"]["command_seq"], 1)
+
+    def test_500_evaluation_steps_always_take_20_simulated_seconds(self) -> None:
+        for mode in ("no_commands", "expired_hold", "identical_targets"):
+            with self.subTest(mode=mode):
+                env, bundle = self.make_bundle(step_limit=500, success_after=None)
+                runtime = bundle.runtime
+                runtime.reset(episode_id="episode-1")
+                if mode == "expired_hold":
+                    runtime.submit_command(make_command(1))
+                for tick in range(4999):
+                    if mode == "identical_targets" and tick % 10 == 0:
+                        runtime.submit_command(CanonicalCommand.from_dict({
+                            **make_command(tick // 10 + 1, expires=100).to_dict(),
+                            "apply_after_sim_ts": runtime.clock.now(),
+                        }))
+                    runtime.tick()
+                self.assertEqual(bundle.task.status().action_count, (499,))
+                self.assertFalse(bundle.task.status().done[0])
+                runtime.tick()
+                self.assertEqual(runtime.state, EpisodeState.FAILED)
+                self.assertEqual(env.physics_steps, 5000)
+                self.assertEqual(env.take_action_cnt, [500])
+                self.assertEqual(env.reward_manager.steps, 500)
+                self.assertAlmostEqual(runtime.clock.now(), 20.0)
+                result = runtime.result()["result"]
+                self.assertEqual(result["evaluation_steps"], 500)
+                self.assertEqual(result["evaluation_dt_s"], .04)
+                applied = runtime.metrics()["runtime"]["commands"]["applied"]
+                self.assertEqual(applied, {"no_commands": 0, "expired_hold": 1,
+                                          "identical_targets": 500}[mode])
+
+    def test_reset_discards_partial_evaluation_period(self) -> None:
+        _, bundle = self.make_bundle(success_after=None)
+        runtime = bundle.runtime
+        runtime.reset(episode_id="episode-1")
+        for _ in range(9):
+            runtime.tick()
+        runtime.reset(episode_id="episode-2")
+        runtime.tick()
+        self.assertEqual(bundle.task.status().action_count, (0,))
 
 
 if __name__ == "__main__":

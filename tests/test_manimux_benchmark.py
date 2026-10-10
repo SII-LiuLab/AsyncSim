@@ -43,7 +43,8 @@ class FinishedRuntime:
             "inference_time_s": 0.04, "wall_elapsed_s": 0.5,
             "asyncsim_result": {
                 "episode_id": "episode-fake", "state": "succeeded", "sim_ts": 0.4,
-                "result": {"success_rate": 1.0, "score": 0.9, "action_count": 2},
+                "result": {"success_rate": 1.0, "score": 0.9, "action_count": 2,
+                           "evaluation_dt_s": .2, "evaluation_steps": 2},
             },
             "asyncsim_metrics": {
                 "episode_id": "episode-fake", "sim_ts": 0.4,
@@ -193,6 +194,8 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
             resolved = load_json(written / "_manimux_config.json")
             self.assertEqual(manifest["metadata"]["manimux_git_commit"], "test-sha")
             self.assertEqual(result["extra"]["manimux_session_id"], "manimux-fake")
+            self.assertEqual(result["extra"]["evaluation_dt_s"], .2)
+            self.assertEqual(result["extra"]["evaluation_steps"], 2)
             self.assertEqual(audit["manimux_events"][0]["request_seq"], 1)
             self.assertEqual(audit["actions"][0]["command_seq"], 2)
             self.assertEqual(metrics["commands"]["last_applied"]["plan_id"], "p1")

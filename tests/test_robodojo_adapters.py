@@ -162,12 +162,12 @@ class FakeTaskEnv:
 
 
 class TaskAdapterTests(unittest.TestCase):
-    def test_reward_uses_action_steps_and_reports_success(self) -> None:
+    def test_reward_uses_control_steps_and_reports_success(self) -> None:
         env = FakeTaskEnv(success_after=2)
         adapter = TaskAdapter(env)
         adapter.reset(seed=7)
-        first = adapter.action_applied()
-        second = adapter.action_applied()
+        first = adapter.control_step_complete()
+        second = adapter.control_step_complete()
         self.assertEqual(first.action_count, (1,))
         self.assertEqual(second.done, (True,))
         self.assertEqual(second.success, (True,))
@@ -180,8 +180,8 @@ class TaskAdapterTests(unittest.TestCase):
         env = FakeTaskEnv(success_after=None)
         adapter = TaskAdapter(env, step_limit=2)
         adapter.reset()
-        adapter.action_applied()
-        status = adapter.action_applied()
+        adapter.control_step_complete()
+        status = adapter.control_step_complete()
         self.assertEqual(status.done, (True,))
         self.assertEqual(status.success, (False,))
         self.assertEqual(adapter.result()["success_rate"], 0.0)
@@ -191,7 +191,7 @@ class TaskAdapterTests(unittest.TestCase):
         adapter = TaskAdapter(env)
         adapter.reset()
         env.success[0] = False
-        status = adapter.action_applied()
+        status = adapter.control_step_complete()
         self.assertEqual(status.done, (True,))
         self.assertEqual(status.success, (False,))
         self.assertEqual(env.end_flag, [True])

@@ -13,8 +13,9 @@ sys.path.insert(0, str(ROOT / "manimux"))
 
 from manimux.cli import load_config  # noqa: E402
 from manimux.policy_adapter import build_policy_adapter  # noqa: E402
+from manimux.policies.xpolicylab.codec import GroupLayout, encode_observation  # noqa: E402
 from manimux.runtime.rtc.request import RtcInferenceRequest  # noqa: E402
-from manimux.types import ActionContext, InferenceRequest, ObservationSnapshot, RobotState  # noqa: E402
+from manimux.types import ActionContext, InferenceRequest, ObservationSnapshot, RobotState, SensorFrame  # noqa: E402
 
 
 @unittest.skipUnless(find_spec("mink") and find_spec("quadprog"), "需要 X5 IK 依赖")
@@ -31,11 +32,51 @@ class XR1X5Tests(unittest.TestCase):
             "right_arm": np.array([-.3, .7, -.8, .2, -.4, .3, .6]),
         }
 
+    def observation(self, *, openings=None):
+        openings = openings or {name: q[-1] for name, q in self.anchor.items()}
+        frames = {name: SensorFrame(name, np.zeros((2, 3, 3), dtype=np.uint8), 100, 1)
+                  for name in ("head", "left_wrist", "right_wrist")}
+        packet = {"episode_id": "test", "seq": 1, "capture_ts": .1, "available_ts": .1,
+                  "payload": {0: {name.replace("_arm", "_ee") + "_joint_state": [opening]
+                                  for name, opening in openings.items()}}}
+        return ObservationSnapshot(RobotState(self.anchor, 100, 1), frames,
+                                   {"proprio.joint_state": packet})
+
     def request(self, seq=1, session="test"):
-        obs = ObservationSnapshot(RobotState(self.anchor, 100, 1))
+        obs = self.adapter.build_observation(self.observation())
         request = InferenceRequest(session, seq, 100, 10**10, obs, "insert the key")
         self.adapter.prepare_request(request)
         return ActionContext(seq, 100, 200)
+
+    def test_policy_and_delta_anchor_use_applied_gripper_target(self):
+        measured = self.observation(openings={"left_arm": .2, "right_arm": .3})
+        policy_view = self.adapter.build_observation(measured)
+        self.assertEqual(measured.state.groups["left_arm"][-1], .4)
+        self.assertEqual(measured.state.groups["right_arm"][-1], .6)
+        self.assertEqual(policy_view.state.groups["left_arm"][-1], .2)
+        self.assertEqual(policy_view.state.groups["right_arm"][-1], .3)
+        wire = encode_observation(
+            policy_view, layouts=[GroupLayout(name, name.split("_")[0], 6, 1) for name in self.anchor],
+            camera_map=self.config["policy"]["adapter"]["camera_map"], instruction="insert tubes", frequency=25,
+        )
+        np.testing.assert_allclose(wire["state"]["left_ee_joint_state"], [.2])
+        np.testing.assert_allclose(wire["state"]["right_ee_joint_state"], [.3])
+        np.testing.assert_array_equal(policy_view.state.groups["left_arm"][:6], self.anchor["left_arm"][:6])
+        request = InferenceRequest("test", 1, 100, 10**10, policy_view)
+        self.adapter.prepare_request(request)
+        actions = np.zeros((3, 60))
+        actions[:, 6] = .05
+        actions[:, 14] = -.1
+        chunk = self.adapter.decode_action(actions, ActionContext(1, 100, 200))
+        np.testing.assert_allclose(chunk.groups["left_arm"][:, -1], [.25] * 3)
+        np.testing.assert_allclose(chunk.groups["right_arm"][:, -1], [.2] * 3)
+        self.assertIs(policy_view.stream_packets, measured.stream_packets)
+
+    def test_missing_control_observation_fails_explicitly(self):
+        obs = self.observation()
+        obs.stream_packets.clear()
+        with self.assertRaisesRegex(ValueError, "gripper control state"):
+            self.adapter.build_observation(obs)
 
     def test_configuration_pins_huggingface_layout(self):
         self.assertEqual(self.config["policy"]["horizon_policy_steps"], 30)
@@ -87,7 +128,7 @@ class XR1X5Tests(unittest.TestCase):
         targets[:, 13] -= .1
         request = RtcInferenceRequest(
             "rtc-test", 1, 100, 10**10,
-            ObservationSnapshot(RobotState(self.anchor, 100, 1)), "insert the key",
+            self.adapter.build_observation(self.observation()), "insert the key",
             action_condition=targets, condition_weights=np.ones(30),
         )
         prepared = self.adapter.prepare_request(request)
