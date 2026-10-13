@@ -5,11 +5,43 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 import importlib
+import json
 import os
 from pathlib import Path
 from typing import Any
 
 from async_server.errors import UnstableLayoutError
+
+
+def _reuse_tiled_capture_on_soft_reset(capture: Any) -> None:
+    """Keep official tiled products for unchanged cameras; restart after a hard reset."""
+    if not hasattr(capture, "tiled_render_products"):
+        return
+    original_reset = capture.reset
+    signature = None
+
+    def camera_signature() -> tuple[Any, ...]:
+        return (id(capture.sim), tuple(
+            tuple((id(camera), camera.prim_path, tuple(camera._resolution)) for camera in row)
+            for row in capture.camera_manager.cameras
+        ))
+
+    def reset() -> None:
+        nonlocal signature
+        current = camera_signature()
+        if signature is None:
+            if capture.tiled_render_products:
+                raise RuntimeError("CaptureRestartRequired: unexpected preexisting tiled products")
+            original_reset()
+            signature = current
+        elif current != signature:
+            raise RuntimeError("CaptureRestartRequired: camera/backend changed; restart simulator")
+        count = len(capture.camera_manager.cameras[0])
+        if len(capture.tiled_render_products) != count or len(capture.tiled_cameras) != count:
+            raise RuntimeError("CaptureRestartRequired: tiled camera resource count changed")
+        print(json.dumps({"event": "capture_soft_reset", "render_products": count}), flush=True)
+
+    capture.reset = reset
 
 
 def build_robodojo_config(
@@ -93,7 +125,9 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
         def __init__(self, env_config: Any, simulation_app: Any, **env_kwargs: Any):
             super().__init__(env_config, simulation_app, **env_kwargs)
             self.eval_cfg = env_config.eval_cfg
+            self.eval_seed = _non_negative_int(self.eval_cfg.get("seed", 0), "eval_seed")
             self.task_name = str(self.eval_cfg["task_name"])
+            _reuse_tiled_capture_on_soft_reset(self.capture_manager)
             self.obs_config = deepcopy(self.eval_cfg.get("observation", {}))
             self.description_cfg = self.eval_cfg.get("description", {})
             self.obs_manager = ObsManager(

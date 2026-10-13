@@ -96,7 +96,7 @@ class OpenWAMX5Tests(unittest.TestCase):
         self.assertEqual(identity["checkpoint_variant"], "2c1302294e3ba8319bbdb2c803b7a27de9292d03")
         self.assertEqual(identity["action_horizon"], 32)
         self.assertEqual(self.config["inference"]["inference_schedule"], "serial")
-        self.assertEqual(self.config["inference"]["algorithm"], "manimux")
+        self.assertEqual(self.config["inference"]["algorithm"], "serial")
         executor = AsyncSimRuntimeBenchmarkExecutor(EXPERIMENT, local=LOCAL)
         executor.validate_profile("insert_key", load_profile(PROFILE).streams)
         with self.assertRaisesRegex(ValueError, "lacks"):

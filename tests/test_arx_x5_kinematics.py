@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "manimux"))
 
-from manimux.embodiments.arm.arx_x5 import ArxX5Arm, ArxX5Kinematics  # noqa: E402
+from manimux.embodiments.arm.arx_x5 import RoboDojoX5Arm, ArxX5Kinematics  # noqa: E402
 from manimux.embodiments.robot.base import RobotModel  # noqa: E402
 
 
@@ -20,7 +20,7 @@ class ArxX5KinematicsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.robot = RobotModel.from_config(
-            ROOT / "manimux/manimux/configs/embodiment/robot/arx_x5_dual.yaml"
+            ROOT / "manimux/manimux/configs/embodiment/robot/robodojo_x5_dual.yaml"
         )
 
     def setUp(self):
@@ -42,7 +42,7 @@ class ArxX5KinematicsTests(unittest.TestCase):
 
     def test_offline_provider_cannot_be_used_as_hardware(self):
         with self.assertRaises(TypeError):
-            ArxX5Arm()
+            RoboDojoX5Arm()
 
     def test_gripper_mapping_and_pose_independence(self):
         q = np.array([.4, .8, -.9, .2, .5, -.3, 0.])

@@ -103,7 +103,7 @@ def main():
     if args.samples < 1:
         parser.error("--samples must be positive")
     assembly = RobotModel.from_config(
-        ROOT / "manimux/manimux/configs/embodiment/robot/arx_x5_dual.yaml"
+        ROOT / "manimux/manimux/configs/embodiment/robot/robodojo_x5_dual.yaml"
     )
     model = assembly.kinematics.models["left_arm"]
     urdf = urdf_chain(args.assets / "X5A.urdf")

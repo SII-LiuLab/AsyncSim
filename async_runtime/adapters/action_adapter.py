@@ -67,7 +67,17 @@ class ActionAdapter:
         target = self._canonical_target
         if target is not None:
             meta_controls: list[Any] = [[] for _ in range(self.num_envs)]
-            meta_control = self.meta_control_factory(deepcopy(target))
+            control = deepcopy(target)
+            # Official interactive tasks queue support-arm controls per physics tick.
+            support_actions = getattr(self.env, "support_arm_action", None)
+            if getattr(self.env, "interact", False) and support_actions is not None:
+                queue = support_actions[self.env_idx]
+                if queue:
+                    support = queue[0]
+                    if control.keys() & support.keys():
+                        raise ValueError("support-arm controls must not overwrite canonical target controls")
+                    control.update(deepcopy(queue.pop(0)))
+            meta_control = self.meta_control_factory(control)
             meta_control = self.control_manager.update_current_missing_ctrl_info(self.env_idx, meta_control)
             self.control_manager.update_prev_control(self.env_idx, meta_control)
             meta_controls[self.env_idx] = meta_control
