@@ -8,3 +8,5 @@ __pycache__/
 *checkpoint*/
 checkpoints
 *weekly*/
+!/skills/qz-eval/
+!/skills/qz-eval/**

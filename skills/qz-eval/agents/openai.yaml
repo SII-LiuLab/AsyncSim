@@ -1,0 +1,4 @@
+interface:
+  display_name: "QZ RoboDojo Eval"
+  short_description: "Launch and verify QZ native sync and async evaluations"
+  default_prompt: "Use $qz-eval to prepare and launch the requested RoboDojo evaluation on QZ, preserving its mode, checkpoint, layouts, and GPU budget."
