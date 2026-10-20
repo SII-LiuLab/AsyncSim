@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
@@ -155,7 +156,36 @@ class BenchmarkRunner:
                 written.append(await self._run_one(plan, condition, seed))
         return tuple(written)
 
-    async def _run_one(self, plan: BenchmarkPlan, condition: BenchmarkCondition, seed: int) -> Path:
+    async def run_parallel(self, plan: BenchmarkPlan, executors: Sequence[EpisodeExecutor]) -> tuple[Path, ...]:
+        """Run fixed batches, with one independent executor per environment slot."""
+        executors = tuple(executors)
+        if len(executors) < 2 or len({id(item) for item in executors}) != len(executors):
+            raise ValueError("parallel evaluation requires at least two distinct executors")
+        if len(plan.seeds) % len(executors):
+            raise ValueError("seed count must be a multiple of the environment count (fixed batches)")
+        if any(condition.kind != "async" for condition in plan.conditions):
+            raise ValueError("parallel evaluation only supports async conditions")
+        if any(not getattr(item, "uses_manimux", False) for item in executors):
+            raise ValueError("parallel benchmark executors must declare uses_manimux=True")
+        written = []
+        for condition in plan.conditions:
+            for offset in range(0, len(plan.seeds), len(executors)):
+                batch = await asyncio.gather(*(
+                    self._run_one(plan, condition, seed, executor=executor)
+                    for seed, executor in zip(
+                        plan.seeds[offset:offset + len(executors)], executors, strict=True,
+                    )
+                ), return_exceptions=True)
+                # Let successful slots write their results before reporting a peer failure.
+                failure = next((item for item in batch if isinstance(item, BaseException)), None)
+                if failure is not None:
+                    raise failure
+                written.extend(batch)
+        return tuple(written)
+
+    async def _run_one(
+        self, plan: BenchmarkPlan, condition: BenchmarkCondition, seed: int, *, executor: EpisodeExecutor | None = None,
+    ) -> Path:
         profile_data: AsyncProfile | Mapping[str, Any]
         if condition.profile is None:
             profile_data = {
@@ -181,7 +211,8 @@ class BenchmarkRunner:
             checkpoint=plan.checkpoint,
             output_directory=run_directory,
         )
-        callable_executor = self.executor.run if hasattr(self.executor, "run") else self.executor
+        selected_executor = self.executor if executor is None else executor
+        callable_executor = selected_executor.run if hasattr(selected_executor, "run") else selected_executor
         outcome = callable_executor(request)
         if inspect.isawaitable(outcome):
             outcome = await outcome
@@ -197,7 +228,10 @@ class BenchmarkRunner:
             profile_name=profile_data.name if isinstance(profile_data, AsyncProfile) else str(profile_data["name"]),
             profile_sha256=profile_digest,
             git_commit=self.git_commit,
-            metadata=plan.metadata,
+            metadata={**plan.metadata, **({
+                "env_index": selected_executor.config["robot"]["options"].get("env_index", 0),
+                "policy_url": selected_executor.config["policy"]["options"].get("server"),
+            } if executor is not None and hasattr(selected_executor, "config") else {})},
         )
         async_metrics = build_async_metrics(outcome.runtime_metrics, outcome.audit)
         artifacts = BenchmarkArtifacts(

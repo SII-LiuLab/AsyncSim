@@ -74,7 +74,9 @@ class AsyncProfile:
             "streams": {name: asdict(profile) for name, profile in sorted(self.streams.items())},
         }
 
-    def create_runtime(self, producers: Mapping[str, Callable[[str, float], Any]]) -> AsyncEpisodeRuntime:
+    def create_runtime(
+        self, producers: Mapping[str, Callable[[str, float], Any]], *, clock: SimClock | None = None,
+    ) -> AsyncEpisodeRuntime:
         """按 profile 构造纯 CPU runtime；调用方绑定 physics/command/task adapter。"""
         if not isinstance(producers, Mapping):
             raise TypeError("producers must be a mapping")
@@ -83,7 +85,7 @@ class AsyncProfile:
         if missing or extra:
             raise ValueError(f"producer streams do not match profile; missing={sorted(missing)}, extra={sorted(extra)}")
         runtime = AsyncEpisodeRuntime(
-            clock=self.clock.create(),
+            clock=self.clock.create() if clock is None else clock,
             physics_dt=self.clock.physics_dt_s,
             command_delay_s=self.commands.apply_delay_ms / 1000.0,
         )

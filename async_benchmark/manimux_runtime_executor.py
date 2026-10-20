@@ -21,6 +21,7 @@ class AsyncSimRuntimeBenchmarkExecutor:
         timeout_s: float = 3600.0,
         request_timeout_s: float = 900.0, max_actions: int = 10_000,
         runtime_factory: Callable[..., Any] | None = None,
+        env_index: int | None = None,
     ) -> None:
         from manimux.cli import load_config
         from manimux.runtime.asyncsim import AsyncSimRuntime
@@ -37,6 +38,10 @@ class AsyncSimRuntimeBenchmarkExecutor:
             self.config["robot"]["options"]["endpoint"] = endpoint
         if policy_url is not None:
             self.config["policy"]["options"]["server"] = policy_url
+        if env_index is not None:
+            if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index < 0:
+                raise ValueError("env_index must be a non-negative integer")
+            self.config["robot"]["options"]["env_index"] = env_index
         self.timeout_s = timeout_s
         self.request_timeout_s = request_timeout_s
         self.max_actions = max_actions
@@ -64,7 +69,10 @@ class AsyncSimRuntimeBenchmarkExecutor:
         config = deepcopy(self.config)
         from manimux.embodiments.asyncsim import AsyncSimClient
 
-        client = AsyncSimClient(config["robot"]["options"]["endpoint"], timeout_s=self.request_timeout_s)
+        client = AsyncSimClient(
+            config["robot"]["options"]["endpoint"], timeout_s=self.request_timeout_s,
+            env_index=config["robot"]["options"].get("env_index", 0),
+        )
         runtime = self.runtime_factory(config, client=client)
         run = await asyncio.to_thread(
             runtime.run_policy, seed=request.seed,

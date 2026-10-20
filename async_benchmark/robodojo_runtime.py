@@ -59,15 +59,7 @@ def build_robodojo_runtime(
     )
     runtime = profile.create_runtime({stream: sensors.capture for stream in profile.streams})
     task = TaskAdapter(env)
-    control_hz = float(obs_manager.collect_freq)
-    if not math.isfinite(control_hz) or control_hz <= 0:
-        raise ValueError("RoboDojo observation/control frequency must be finite and positive")
-    control_dt_s = 1.0 / control_hz
-    physics_per_control = control_dt_s / runtime.physics_dt
-    if not math.isfinite(physics_per_control) or not math.isclose(
-        physics_per_control, round(physics_per_control), abs_tol=1e-9,
-    ) or physics_per_control < 1:
-        raise ValueError("RoboDojo control period must be an integer number of physics ticks")
+    control_dt_s = _control_period(env, runtime.physics_dt)
 
     def control_step_complete(indices: tuple[int, ...]) -> None:
         status = task.control_step_complete(indices)
@@ -109,6 +101,20 @@ def build_robodojo_runtime(
     if callable(close):
         runtime.add_close_handler(close)
     return RoboDojoRuntimeBundle(runtime, task, sensors, actions, render)
+
+
+def _control_period(env: Any, physics_dt: float) -> float:
+    control_hz = float(env.obs_manager.collect_freq)
+    if not math.isfinite(control_hz) or control_hz <= 0:
+        raise ValueError("RoboDojo observation/control frequency must be finite and positive")
+    control_dt_s = 1.0 / control_hz
+    physics_per_control = control_dt_s / physics_dt
+    if not math.isfinite(physics_per_control) or not math.isclose(
+        physics_per_control, round(physics_per_control), abs_tol=1e-9,
+    ) or physics_per_control < 1:
+        raise ValueError("RoboDojo control period must be an integer number of physics ticks")
+
+    return control_dt_s
 
 
 def _task_result(status: TaskStatus, aggregate: dict[str, Any]) -> dict[str, Any]:

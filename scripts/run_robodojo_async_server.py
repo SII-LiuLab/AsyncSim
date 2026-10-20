@@ -27,11 +27,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/manimux_zero_delay.yml")
     parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
     parser.add_argument("--num-envs", type=int, default=1)
+    parser.add_argument("--clutter-env-limit", type=int, help="explicit parallel limit for *_random tasks")
     parser.add_argument("--device-id", type=int, default=0)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--tick-interval", type=float, default=0.0)
     parser.add_argument("--startup-timeout", type=float, default=900.0)
+    parser.add_argument("--batch-reset-timeout", type=float, default=900.0)
     parser.add_argument(
         "--recording-root", type=Path, default=PROJECT_ROOT / "async_eval_result",
         help="allow per-eval video output only beneath this directory",
@@ -57,8 +59,15 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                 num_envs=args.num_envs,
                 device_id=args.device_id,
                 eval_seed=args.eval_seed,
+                clutter_env_limit=args.clutter_env_limit,
             )
             env = create_async_robodojo_env(config, simulation_app)
+            if env.num_envs > 1:
+                from async_benchmark.parallel_robodojo_runtime import build_parallel_robodojo_runtime
+
+                return build_parallel_robodojo_runtime(
+                    env, profile, reset_timeout_s=args.batch_reset_timeout,
+                ).runtime
             bundle = build_robodojo_runtime(
                 env, profile, seed_transform=layout_seed_batch,
             )

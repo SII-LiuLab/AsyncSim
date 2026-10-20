@@ -11,8 +11,8 @@ from pathlib import Path
 import signal
 from typing import Any
 
-from async_runtime.packet import PacketValidationError
 from async_runtime.canonical_command import CanonicalCommand
+from async_runtime.packet import PacketValidationError
 from async_server.errors import UnstableLayoutError
 from async_server.protocol import ProtocolError, Request, Response
 from async_server.runtime import EpisodeMismatchError, SimulatorLoop, SimulatorLoopError
@@ -39,7 +39,10 @@ class AsyncSimServer:
             return
         if session.episode_id is not None:
             try:
-                self.simulator.call("safe_hold", expected_episode=session.episode_id)
+                self.simulator.call(
+                    "safe_hold", expected_episode=session.episode_id, env_index=session.env_index,
+                    release_owner=True, session_id=session.session_id,
+                )
             except (EpisodeMismatchError, SimulatorLoopError, TimeoutError):
                 pass
         session.close()
@@ -91,24 +94,34 @@ class AsyncSimServer:
 
     def _dispatch(self, session: ClientSession, request: Request) -> dict[str, Any]:
         payload = request.payload
+        env_index = payload.get("env_index", session.env_index)
+        if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index < 0:
+            raise ProtocolError("env_index must be a non-negative integer")
+        if session.episode_id is not None and env_index != session.env_index:
+            raise SessionError("a bound session cannot switch environments")
+
+        def call(operation: str, **values: Any) -> Any:
+            return self.simulator.call(operation, env_index=env_index, **values)
+
         if request.op == "health":
-            result = self.simulator.call("health")
+            result = call("health")
             result["session_id"] = session.session_id
             result["session_count"] = self.sessions.count()
             return result
         if request.op == "reset":
-            result = self.simulator.call(
+            result = call(
                 "reset",
+                session_id=session.session_id,
                 seed=self._optional_seed(payload.get("seed")),
                 episode_id=self._optional_string(payload.get("episode_id"), "episode_id"),
                 recording_directory=self._recording_directory(payload.get("recording_directory")),
             )
-            session.bind_episode(result["episode_id"])
+            session.bind_episode(result["episode_id"], env_index)
             return result
         if request.op == "subscribe":
             episode_id = session.require_episode()
             streams = self._streams(payload.get("streams"))
-            available = set(self.simulator.call("streams", expected_episode=episode_id))
+            available = set(call("streams", expected_episode=episode_id))
             unknown = set(streams).difference(available)
             if unknown:
                 raise KeyError(f"unknown streams: {sorted(unknown)}")
@@ -116,7 +129,7 @@ class AsyncSimServer:
         if request.op == "poll":
             stream = self._string(payload.get("stream"), "stream")
             session.require_subscription(stream)
-            packets = self.simulator.call(
+            packets = call(
                 "poll",
                 expected_episode=session.require_episode(),
                 stream=stream,
@@ -127,7 +140,7 @@ class AsyncSimServer:
         if request.op == "get_latest":
             stream = self._string(payload.get("stream"), "stream")
             session.require_subscription(stream)
-            packet = self.simulator.call(
+            packet = call(
                 "get_latest",
                 expected_episode=session.require_episode(),
                 stream=stream,
@@ -139,7 +152,7 @@ class AsyncSimServer:
             streams = self._streams(payload.get("streams"))
             for stream in streams:
                 session.require_subscription(stream)
-            return self.simulator.call(
+            return call(
                 "read_snapshot",
                 expected_episode=episode_id,
                 streams=streams,
@@ -152,16 +165,18 @@ class AsyncSimServer:
                 raise EpisodeMismatchError(
                     f"command episode {command.episode_id!r} does not match session episode {episode_id!r}"
                 )
-            return self.simulator.call("submit_command", expected_episode=episode_id, command=command)
+            return call("submit_command", expected_episode=episode_id, command=command)
         if request.op == "get_metrics":
-            return self.simulator.call("get_metrics", expected_episode=session.require_episode())
+            return call("get_metrics", expected_episode=session.require_episode())
         if request.op == "get_result":
-            return self.simulator.call("get_result", expected_episode=session.require_episode())
+            return call("get_result", expected_episode=session.require_episode())
         if request.op == "close":
             episode_id = session.episode_id
             result: dict[str, Any] = {"closed": True}
             if episode_id is not None:
-                result["episode"] = self.simulator.call("safe_hold", expected_episode=episode_id)
+                result["episode"] = call(
+                    "safe_hold", expected_episode=episode_id, release_owner=True, session_id=session.session_id,
+                )
             session.close()
             return result
         raise ProtocolError(f"unsupported operation {request.op!r}")

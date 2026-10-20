@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from enum import StrEnum
 import itertools
 import math
-from dataclasses import replace
 from typing import Any
 
 from async_runtime.canonical_command import CanonicalCommand, CommandBuffer
@@ -202,23 +202,36 @@ class AsyncEpisodeRuntime:
         return self.info()
 
     def tick(self, dt: float | None = None) -> list[StreamPacket]:
+        sim_ts = self.begin_tick(dt)
+        if sim_ts is None:
+            return []
+        if self._physics_handler is not None:
+            self._physics_handler(sim_ts, self.physics_dt if dt is None else dt)
+        return self.complete_tick(sim_ts)
+
+    def begin_tick(self, dt: float | None = None, *, sim_ts: float | None = None) -> float | None:
+        """Apply due commands before a standalone or shared physics step."""
         self._require_episode()
         if self.state == EpisodeState.READY:
             self.start()
         if self.state not in (EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
-            return []
+            return None
         if dt is None:
             dt = self.physics_dt
-        self.clock.advance(dt)
+        if sim_ts is None:
+            self.clock.advance(dt)
+        else:
+            self.clock.sleep_until(sim_ts)
         sim_ts = self.clock.now()
         self.metrics_recorder.tick()
 
         if self.state == EpisodeState.RUNNING:
             self._apply_due_command(sim_ts)
 
-        if self._physics_handler is not None:
-            self._physics_handler(sim_ts, dt)
+        return sim_ts
 
+    def complete_tick(self, sim_ts: float) -> list[StreamPacket]:
+        """Capture and deliver streams after physics has advanced."""
         packets = []
         for event in self.stream_scheduler.tick(sim_ts):
             packet = self._capture(event.stream, event.capture_ts)
