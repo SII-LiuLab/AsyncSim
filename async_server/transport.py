@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
+import math
 from threading import Event, Thread, current_thread
 from typing import Any
 
@@ -78,11 +79,15 @@ class WebSocketTransport:
         host: str = "127.0.0.1",
         port: int = 8765,
         max_size: int = 64 * 1024 * 1024,
+        ping_timeout_s: float = 20.0,
     ):
+        if not math.isfinite(ping_timeout_s) or ping_timeout_s <= 0:
+            raise ValueError("ping_timeout_s must be finite and greater than zero")
         self.application = application
         self.host = host
         self.port = port
         self.max_size = max_size
+        self.ping_timeout_s = float(ping_timeout_s)
         self._server: Server | None = None
 
     @property
@@ -98,7 +103,10 @@ class WebSocketTransport:
     async def start(self) -> None:
         if self._server is not None:
             return
-        self._server = await serve(self._handle_connection, self.host, self.port, max_size=self.max_size)
+        self._server = await serve(
+            self._handle_connection, self.host, self.port,
+            max_size=self.max_size, ping_timeout=self.ping_timeout_s,
+        )
 
     async def close(self) -> None:
         server = self._server

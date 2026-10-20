@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -18,7 +19,6 @@ from async_benchmark.profile_loader import CommandProfile, AsyncProfile, ClockPr
 from async_benchmark.profile_loader import load_profile
 from async_benchmark.runner import BenchmarkCondition, BenchmarkPlan, BenchmarkRequest, BenchmarkRunner
 from async_benchmark.result_schema import load_json
-from scripts.run_async_benchmark import _parser, _run
 from async_runtime.clock import DeterministicClock
 from async_runtime.episode import AsyncEpisodeRuntime
 from async_server.runtime import SimulatorLoop
@@ -26,6 +26,12 @@ from async_server.errors import UnstableLayoutError
 from async_server.server import AsyncSimServer
 from async_server.transport import WebSocketTransport
 from manimux.embodiments.asyncsim.client import AsyncSimClient as ManiMuxAsyncSimClient, AsyncSimRemoteError
+
+# ManiMux has its own scripts package; load the AsyncSim CLI by its file path.
+spec = importlib.util.spec_from_file_location("asyncsim_benchmark_cli", ROOT / "scripts/run_async_benchmark.py")
+benchmark_cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(benchmark_cli)
+_parser, _run = benchmark_cli._parser, benchmark_cli._run
 
 
 class FinishedRuntime:
@@ -95,6 +101,14 @@ def profile():
 
 
 class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wire_client_heartbeat_matches_long_rpc_deadline(self):
+        for timeout_s, expected in ((10, 20), (900, 900)):
+            with self.subTest(timeout_s=timeout_s), patch("websockets.sync.client.connect") as connect:
+                client = ManiMuxAsyncSimClient("ws://127.0.0.1:8765", timeout_s=timeout_s)
+                client.connect()
+                self.assertEqual(connect.call_args.kwargs["ping_timeout"], expected)
+                self.assertEqual(connect.call_args.kwargs["open_timeout"], timeout_s)
+
     async def test_unstable_reset_round_trips_without_closing_websocket(self):
         def factory():
             runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.01)

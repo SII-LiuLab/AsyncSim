@@ -53,6 +53,25 @@ class MsgpackCodecTests(unittest.TestCase):
 
 
 class ClientCompatibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_heartbeat_allows_the_configured_rpc_deadline(self) -> None:
+        for timeout_s, expected in ((10, 20), (900, 900)):
+            with self.subTest(timeout_s=timeout_s), patch.object(
+                client_module, "connect", new_callable=AsyncMock,
+            ) as connect:
+                client = AsyncSimClient("ws://127.0.0.1:8765", timeout_s=timeout_s)
+                await client.connect()
+                self.assertEqual(connect.await_args.kwargs["ping_timeout"], expected)
+                self.assertEqual(client.timeout_s, timeout_s)
+
+    async def test_server_heartbeat_remains_bounded_and_configurable(self) -> None:
+        with patch("async_server.transport.serve", new_callable=AsyncMock) as serve:
+            transport = WebSocketTransport(None, ping_timeout_s=900)
+            await transport.start()
+            self.assertEqual(serve.await_args.kwargs["ping_timeout"], 900)
+        for invalid in (0, -1, float("inf"), float("nan")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                WebSocketTransport(None, ping_timeout_s=invalid)
+
     async def test_proxy_option_is_only_passed_when_supported(self) -> None:
         for supports_proxy in (False, True):
             with self.subTest(supports_proxy=supports_proxy):

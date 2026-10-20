@@ -52,7 +52,10 @@ class AsyncSimClient:
 
     async def connect(self) -> AsyncSimClient:
         if self._connection is None:
-            options: dict[str, Any] = {"open_timeout": self.timeout_s, "max_size": self.max_size}
+            options: dict[str, Any] = {
+                "open_timeout": self.timeout_s, "max_size": self.max_size,
+                "ping_timeout": max(20.0, self.timeout_s),
+            }
             if _CONNECT_SUPPORTS_PROXY:
                 options["proxy"] = None
             self._connection = await connect(self.uri, **options)

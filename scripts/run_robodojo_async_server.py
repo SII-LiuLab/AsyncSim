@@ -76,6 +76,7 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
         WebSocketTransport(
             AsyncSimServer(simulator, recording_root=args.recording_root),
             host=args.host, port=args.port,
+            ping_timeout_s=max(20.0, args.startup_timeout),
         ),
         startup_timeout_s=args.startup_timeout,
     )
