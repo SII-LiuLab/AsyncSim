@@ -38,6 +38,7 @@ def build_robodojo_runtime(
     env_idx_list: Sequence[int] | None = None,
     meta_control_factory: Callable[[dict[str, Any]], Any] | None = None,
     seed_transform: SeedTransform | None = None,
+    control_chain: str = "joint",
 ) -> RoboDojoRuntimeBundle:
     """绑定观测、动作、任务结束和结果读取，且不让策略接触 ``env``。"""
     obs_manager = getattr(env, "obs_manager", None)
@@ -45,6 +46,8 @@ def build_robodojo_runtime(
         raise TypeError("RoboDojo environment must provide obs_manager")
     if env.num_envs != 1:
         raise ValueError("AsyncSim canonical commands currently require num_envs=1")
+    if control_chain not in {"joint", "motor"}:
+        raise ValueError("control_chain must be joint or motor")
     recorder = RoboDojoVideoRecorder(obs_manager.collect_freq)
     render = RenderAdapter(obs_manager)
     mapper = CanonicalJointMapper(env.robot_manager)
@@ -57,6 +60,16 @@ def build_robodojo_runtime(
         stream_extractors={"proprio.canonical_joint_state": mapper.state_payload},
         on_vision_snapshot=recorder.record,
     )
+    if control_chain == "motor":
+        from async_runtime.adapters.motor_joint_mapper import MotorJointMapper, physical_motor_control_factory
+
+        if "proprio.motor_joint_state" not in profile.streams:
+            raise ValueError("physical motor control requires proprio.motor_joint_state")
+        mapper = MotorJointMapper(env.robot_manager)
+        sensors.stream_extractors["proprio.motor_joint_state"] = mapper.state_payload
+        meta_control_factory = physical_motor_control_factory(
+            meta_control_factory or ActionAdapter._load_meta_control_factory(),
+        )
     runtime = profile.create_runtime({stream: sensors.capture for stream in profile.streams})
     task = TaskAdapter(env)
     control_dt_s = _control_period(env, runtime.physics_dt)
@@ -73,6 +86,7 @@ def build_robodojo_runtime(
         on_control_step=control_step_complete,
         control_dt_s=control_dt_s,
         canonical_mapper=mapper,
+        direct_motor_targets=control_chain == "motor",
     )
     actions.bind(runtime)
 

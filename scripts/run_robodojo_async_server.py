@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import signal
@@ -27,6 +28,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/manimux_zero_delay.yml")
     parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
     parser.add_argument("--num-envs", type=int, default=1)
+    parser.add_argument("--control-chain", choices=("joint", "motor"), default="joint",
+                        help="motor applies physical targets already planned by the client")
+    parser.add_argument("--export-motor-config", type=Path,
+                        help="write robot metadata for the client's isolated IK worker")
     parser.add_argument("--clutter-env-limit", type=int, help="explicit parallel limit for *_random tasks")
     parser.add_argument("--device-id", type=int, default=0)
     parser.add_argument("--host", default="127.0.0.1")
@@ -50,6 +55,10 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
     from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
     profile = load_profile(args.profile)
+    if args.control_chain == "motor" and args.num_envs != 1:
+        raise ValueError("physical motor control currently requires --num-envs 1")
+    if args.export_motor_config is not None and args.control_chain != "motor":
+        raise ValueError("--export-motor-config requires --control-chain motor")
 
     def runtime_factory():
         try:
@@ -61,7 +70,17 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                 eval_seed=args.eval_seed,
                 clutter_env_limit=args.clutter_env_limit,
             )
+            if args.control_chain == "motor":
+                for robot in config.robot.robots:
+                    robot.need_planner = False
             env = create_async_robodojo_env(config, simulation_app)
+            if args.export_motor_config is not None:
+                from async_runtime.adapters.motor_joint_mapper import motor_control_config
+
+                args.export_motor_config.parent.mkdir(parents=True, exist_ok=True)
+                args.export_motor_config.write_text(
+                    json.dumps(motor_control_config(env.robot_manager, sys.executable), indent=2) + "\n",
+                )
             if env.num_envs > 1:
                 from async_benchmark.parallel_robodojo_runtime import build_parallel_robodojo_runtime
 
@@ -69,7 +88,7 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                     env, profile, reset_timeout_s=args.batch_reset_timeout,
                 ).runtime
             bundle = build_robodojo_runtime(
-                env, profile, seed_transform=layout_seed_batch,
+                env, profile, seed_transform=layout_seed_batch, control_chain=args.control_chain,
             )
             return bundle.runtime
         except BaseException:

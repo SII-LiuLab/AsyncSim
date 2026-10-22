@@ -27,6 +27,7 @@ class ActionAdapter:
         on_control_step: ActionCompleteHandler | None = None,
         control_dt_s: float | None = None,
         canonical_mapper: CanonicalJointMapper,
+        direct_motor_targets: bool = False,
     ):
         self.env = env
         self.robot_manager = self._require_attr(env, "robot_manager")
@@ -54,6 +55,7 @@ class ActionAdapter:
         if canonical_mapper is None:
             raise ValueError("canonical_mapper is required")
         self.canonical_mapper = canonical_mapper
+        self.direct_motor_targets = direct_motor_targets
         self._canonical_target: dict[str, Any] | None = None
         self._canonical_fresh = False
 
@@ -90,7 +92,8 @@ class ActionAdapter:
                     raise ValueError("support-arm controls must not overwrite canonical target controls")
                 control.update(deepcopy(queue.pop(0)))
         meta_control = self.meta_control_factory(control)
-        meta_control = self.control_manager.update_current_missing_ctrl_info(self.env_idx, meta_control)
+        if not self.direct_motor_targets:
+            meta_control = self.control_manager.update_current_missing_ctrl_info(self.env_idx, meta_control)
         self.control_manager.update_prev_control(self.env_idx, meta_control)
         return meta_control
 
