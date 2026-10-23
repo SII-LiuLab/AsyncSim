@@ -1,9 +1,11 @@
 """Native interpolation parity and normal asynchronous runtime motor contracts."""
 
 import ast
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -39,6 +41,47 @@ from tests.test_robodojo_adapters import FakeMetaControl
 EXPERIMENT = ROOT / "manimux/manimux/configs/experiments/asyncsim/robodojo_openwam_insert_key_motor.yaml"
 LOCAL = ROOT / "manimux/manimux/configs/local/asyncsim_openwam.example.yaml"
 PROFILE = ROOT / "async_config/profiles/manimux_motor_zero_delay.yml"
+
+
+FAKE_IK_WORKER = """
+import os
+import sys
+from multiprocessing.connection import Client
+
+with Client(sys.argv[1], family="AF_UNIX",
+            authkey=bytes.fromhex(os.environ["MANIMUX_MOTOR_IK_KEY"])) as connection:
+    config = connection.recv()
+    if config.get("fail_initialization"):
+        connection.send({"ready": False, "error": "initialization failed"})
+    else:
+        connection.send({"ready": True, "pid": os.getpid()})
+        try:
+            while True:
+                job = connection.recv()
+                connection.send({**job, "worker_pid": os.getpid()})
+        except EOFError:
+            pass
+"""
+
+
+@contextmanager
+def fake_ik_processes():
+    processes = []
+    real_popen = subprocess.Popen
+
+    def start(args, **kwargs):
+        process = real_popen([sys.executable, "-u", "-c", FAKE_IK_WORKER, args[-1]], **kwargs)
+        processes.append(process)
+        return process
+
+    with patch("manimux.runtime.motor_ik.subprocess.Popen", side_effect=start):
+        try:
+            yield processes
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
 
 
 def robots():
@@ -227,12 +270,97 @@ class ControllerTests(unittest.TestCase):
         config["worker_python"] = "/bin/false"
         config["startup_timeout_s"] = .1
         client = MotorIKClient(config, Path(self.temp.name) / "ik.log")
+        processes = []
+        real_popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            processes.append(process)
+            return process
+
         try:
-            with self.assertRaisesRegex(RuntimeError, "during startup"):
+            with patch("manimux.runtime.motor_ik.subprocess.Popen", side_effect=start), \
+                    self.assertRaisesRegex(RuntimeError, "during startup"):
                 client.start()
+            self.assertIsNone(client.process)
+            self.assertIsNone(client.connection)
         finally:
             client.close()
-        self.assertIsNotNone(client.process.poll())
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
+
+
+class MotorIKLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        config = settings()
+        config["startup_timeout_s"] = 5
+        self.client = MotorIKClient(config, Path(self.temp.name) / "ik.log")
+        self.addCleanup(self.client.close)
+
+    def assert_closed(self):
+        for name in ("process", "connection", "folder", "listener", "log", "pid"):
+            self.assertIsNone(getattr(self.client, name), name)
+
+    def test_close_before_start_and_repeated_close_are_safe(self):
+        self.client.close()
+        self.client.close()
+        self.assert_closed()
+
+    def test_restart_uses_fresh_worker_connection_and_no_old_responses(self):
+        with fake_ik_processes() as processes:
+            for cycle in range(3):
+                self.client.start()
+                connection, log = self.client.connection, self.client.log
+                folder = Path(self.client.folder.name)
+                response = self.client.decode({"cycle": cycle}, timeout=5)
+                self.assertEqual(response, {"cycle": cycle, "worker_pid": processes[-1].pid})
+                self.client.submit({"unread_response": cycle})
+                self.client.close()
+                self.assert_closed()
+                self.assertTrue(connection.closed)
+                self.assertTrue(log.closed)
+                self.assertFalse(folder.exists())
+                self.assertIsNotNone(processes[-1].poll())
+                with patch("manimux.runtime.motor_ik.os.killpg") as kill:
+                    self.client.close()
+                    kill.assert_not_called()
+            self.assertEqual(len(processes), 3)
+
+    def test_duplicate_start_preserves_the_running_worker(self):
+        with fake_ik_processes() as processes:
+            self.client.start()
+            connection, process = self.client.connection, self.client.process
+            with self.assertRaisesRegex(RuntimeError, "already started"):
+                self.client.start()
+            self.assertEqual(len(processes), 1)
+            self.assertIs(self.client.connection, connection)
+            self.assertIs(self.client.process, process)
+            self.assertEqual(self.client.decode({"cycle": 1}, timeout=5)["cycle"], 1)
+            self.client.close()
+
+    def test_process_creation_failure_cleans_up_and_allows_retry(self):
+        with patch("manimux.runtime.motor_ik.subprocess.Popen", side_effect=FileNotFoundError("missing Python")):
+            with self.assertRaisesRegex(FileNotFoundError, "missing Python"):
+                self.client.start()
+        self.assert_closed()
+        with fake_ik_processes():
+            self.client.start()
+            self.assertEqual(self.client.decode({"retry": True}, timeout=5)["retry"], True)
+            self.client.close()
+
+    def test_initialization_failure_reaps_worker_and_allows_retry(self):
+        self.client.config["fail_initialization"] = True
+        with fake_ik_processes() as processes:
+            with self.assertRaisesRegex(RuntimeError, "initialization failed"):
+                self.client.start()
+            self.assert_closed()
+            self.assertIsNotNone(processes[0].poll())
+            self.client.config.pop("fail_initialization")
+            self.client.start()
+            self.assertEqual(self.client.decode({"retry": True}, timeout=5)["retry"], True)
+            self.client.close()
 
 
 class MotorSimulatorTests(unittest.TestCase):
@@ -388,6 +516,23 @@ class PolicyWorker:
 
 class RuntimeIntegrationTests(unittest.TestCase):
     setUp = ControllerTests.setUp
+
+    def test_same_runtime_can_restart_with_a_real_ik_worker(self):
+        clock = WallClock()
+        client = CampaignClient(clock)
+        runtime = AsyncSimRuntime(self.config, client=client, clock=clock)
+        self.addCleanup(runtime.close)
+        with fake_ik_processes() as processes:
+            for _ in range(2):
+                runtime.start(recording_directory=self.temp.name)
+                self.assertEqual(runtime.command_controller.samples, [])
+                runtime.step()
+                self.assertTrue(runtime.command_controller.samples)
+                self.assertEqual(runtime.command_controller.planner.pid, processes[-1].pid)
+                runtime.close()
+                runtime.close()
+                self.assertIsNotNone(processes[-1].poll())
+            self.assertEqual(len(processes), 2)
 
     def test_existing_main_loop_runs_with_unaligned_streams_and_no_pause_api(self):
         clock = WallClock()
