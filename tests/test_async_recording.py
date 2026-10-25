@@ -17,6 +17,34 @@ from async_server.recording import RoboDojoVideoRecorder
 
 
 class RoboDojoRecordingTests(unittest.TestCase):
+    def test_diagnostic_recording_is_preserved_without_a_success_or_failure_label(self):
+        class Writer:
+            def __init__(self, path, *shape, fps):
+                self.out_path = path
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+
+            def append(self, frame):
+                Path(self.out_path).write_bytes(frame.tobytes())
+
+            def close(self, **kwargs):
+                pass
+
+            def abort(self):
+                Path(self.out_path).unlink(missing_ok=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = RoboDojoVideoRecorder(30, writer_factory=Writer)
+            recorder.start(directory, cameras=["camera_0"])
+            recorder.record({0: {"vision": {"camera_0": {"color": np.zeros((2, 2, 3), np.uint8)}}}})
+            # The simulator closes before the host retrieves its finalized paths.
+            recorder.close()
+            paths = recorder.finish(None)
+            self.assertEqual(len(paths), 1)
+            self.assertTrue(paths[0].endswith("_diagnostic.mp4"))
+            recorder.abort()
+            self.assertTrue(Path(paths[0]).exists())
+            self.assertEqual(recorder.finish(None), paths)
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg required")
     def test_three_camera_mp4s_use_robodojo_writer(self) -> None:
         from utils.save_file import VideoStreamWriter

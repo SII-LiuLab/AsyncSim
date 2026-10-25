@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import inspect
 import math
 from typing import Any
 
@@ -29,6 +30,7 @@ class SensorAdapter:
         if not callable(get_obs):
             raise TypeError("obs_manager must provide get_obs()")
         self.obs_manager = obs_manager
+        self._vision_selection = "include_vision" in inspect.signature(get_obs).parameters
         self.env_idx_list = None if env_idx_list is None else self._env_indices(env_idx_list)
         self.render_adapter = render_adapter
         self.stream_extractors = dict(stream_extractors or {})
@@ -66,7 +68,10 @@ class SensorAdapter:
                 if self.render_adapter is None:
                     raise RuntimeError("camera streams require a RenderAdapter")
                 self.render_adapter.capture(capture_ts)
-            observations = self.obs_manager.get_obs(env_idx_list=self.env_idx_list)
+            arguments = {"env_idx_list": self.env_idx_list}
+            if self._vision_selection:
+                arguments["include_vision"] = needs_vision
+            observations = self.obs_manager.get_obs(**arguments)
             if not isinstance(observations, Mapping):
                 raise TypeError("ObsManager.get_obs() must return a mapping")
             if needs_vision and self.on_vision_snapshot is not None:

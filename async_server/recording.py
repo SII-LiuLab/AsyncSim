@@ -22,10 +22,12 @@ class RoboDojoVideoRecorder:
         self._directory: Path | None = None
         self._writers: dict[str, Any] = {}
         self._finished_paths: list[str] = []
+        self._cameras = self.CAMERAS
 
-    def start(self, directory: str | None) -> None:
+    def start(self, directory: str | None, *, cameras=None) -> None:
         self.abort()
         self._finished_paths = []
+        self._cameras = self.CAMERAS if cameras is None else frozenset(cameras)
         if directory is not None:
             if self.fps <= 0:
                 raise ValueError("RoboDojo video recording requires a positive collect_freq")
@@ -46,7 +48,7 @@ class RoboDojoVideoRecorder:
             if frame.ndim != 3 or frame.shape[2] not in (3, 4):
                 raise ValueError(f"invalid RoboDojo RGB frame for {camera}")
             if camera not in self._writers:
-                if not camera.startswith("cam_") or not camera.replace("_", "").isalnum():
+                if not camera.replace("_", "").isalnum():
                     raise ValueError(f"invalid RoboDojo camera name {camera!r}")
                 path = self._directory / "_stream" / f"episode_0000000_{camera}.tmp.mp4"
                 if path.exists():
@@ -56,7 +58,7 @@ class RoboDojoVideoRecorder:
                 )
             self._writers[camera].append(frame)
 
-    def finish(self, success: bool) -> list[str]:
+    def finish(self, success: bool | None) -> list[str]:
         if self._directory is None:
             return list(self._finished_paths)
         directory = self._directory
@@ -64,10 +66,11 @@ class RoboDojoVideoRecorder:
         self._directory = None
         paths = []
         try:
-            if set(writers) != self.CAMERAS:
-                raise RuntimeError(f"RoboDojo video cameras missing: {sorted(self.CAMERAS - set(writers))}")
+            if set(writers) != self._cameras:
+                raise RuntimeError(f"RoboDojo video cameras missing: {sorted(self._cameras - set(writers))}")
             for camera, writer in sorted(writers.items()):
-                target = directory / f"episode_0000000_{camera}_{'success' if success else 'fail'}.mp4"
+                outcome = "diagnostic" if success is None else "success" if success else "fail"
+                target = directory / f"episode_0000000_{camera}_{outcome}.mp4"
                 if target.exists():
                     raise FileExistsError(target)
                 writer.close(announce=False)
@@ -85,3 +88,10 @@ class RoboDojoVideoRecorder:
         self._directory = None
         for writer in writers.values():
             writer.abort()
+
+    def close(self) -> None:
+        """Preserve a normal diagnostic stop; reset still aborts its unfinished video."""
+        if self._writers and set(self._writers) == self._cameras:
+            self.finish(None)
+        else:
+            self.abort()

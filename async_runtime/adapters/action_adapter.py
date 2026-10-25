@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from fractions import Fraction
 import math
 from typing import Any
 
@@ -50,8 +51,11 @@ class ActionAdapter:
         if control_dt_s is not None and (not math.isfinite(control_dt_s) or control_dt_s <= 0):
             raise ValueError("control_dt_s must be finite and positive")
         self.on_control_step = on_control_step
-        self._control_dt_ns = None if control_dt_s is None else round(control_dt_s * 1e9)
+        self._control_dt_ns = (
+            None if control_dt_s is None else Fraction(str(control_dt_s)) * 1_000_000_000
+        )
         self._control_elapsed_ns = 0
+        self._control_count = 0
         if canonical_mapper is None:
             raise ValueError("canonical_mapper is required")
         self.canonical_mapper = canonical_mapper
@@ -105,14 +109,16 @@ class ActionAdapter:
                 self.on_action_complete((self.env_idx,))
         if self._control_dt_ns is not None:
             self._control_elapsed_ns += round(dt * 1e9)
-            if self._control_elapsed_ns >= self._control_dt_ns:
-                self._control_elapsed_ns -= self._control_dt_ns
+            due = int(self._control_elapsed_ns / self._control_dt_ns)
+            while self._control_count < due:
+                self._control_count += 1
                 if self.on_control_step is not None:
                     self.on_control_step((self.env_idx,))
 
     def reset(self) -> None:
         self.release_command()
         self._control_elapsed_ns = 0
+        self._control_count = 0
 
     def bind(self, runtime: Any) -> None:
         """Bind canonical commands, physics and reset to the episode runtime."""

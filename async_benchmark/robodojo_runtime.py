@@ -29,6 +29,7 @@ class RoboDojoRuntimeBundle:
     sensors: SensorAdapter
     actions: ActionAdapter
     render: RenderAdapter
+    recorder: RoboDojoVideoRecorder | None = None
 
 
 def build_robodojo_runtime(
@@ -97,7 +98,9 @@ def build_robodojo_runtime(
             seed = seed_transform(seed, task.num_envs)
         task.reset(seed=seed)
         sensors.reset()
-        recorder.start(runtime.recording_directory)
+        camera_manager = getattr(env, "camera_manager", None)
+        cameras = camera_manager.camera_names[0] if camera_manager is not None else None
+        recorder.start(runtime.recording_directory, cameras=cameras)
 
     runtime.add_reset_handler(reset_task)
     def result() -> dict[str, Any]:
@@ -110,11 +113,11 @@ def build_robodojo_runtime(
         return result
 
     runtime.set_result_provider(result)
-    runtime.add_close_handler(recorder.abort)
+    runtime.add_close_handler(recorder.close)
     close = getattr(env, "close", None)
     if callable(close):
         runtime.add_close_handler(close)
-    return RoboDojoRuntimeBundle(runtime, task, sensors, actions, render)
+    return RoboDojoRuntimeBundle(runtime, task, sensors, actions, render, recorder)
 
 
 def _control_period(env: Any, physics_dt: float) -> float:
@@ -123,9 +126,12 @@ def _control_period(env: Any, physics_dt: float) -> float:
         raise ValueError("RoboDojo observation/control frequency must be finite and positive")
     control_dt_s = 1.0 / control_hz
     physics_per_control = control_dt_s / physics_dt
-    if not math.isfinite(physics_per_control) or not math.isclose(
+    integral = math.isfinite(physics_per_control) and math.isclose(
         physics_per_control, round(physics_per_control), abs_tol=1e-9,
-    ) or physics_per_control < 1:
+    )
+    if not math.isfinite(physics_per_control) or physics_per_control < 1 or (
+        not integral and not getattr(env.obs_manager, "quantized_control", False)
+    ):
         raise ValueError("RoboDojo control period must be an integer number of physics ticks")
 
     return control_dt_s

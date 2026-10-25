@@ -44,6 +44,7 @@ class SimulatorLoop:
         *,
         tick_interval_s: float = 0.001,
         command_timeout_s: float = 10.0,
+        manual_step: bool = False,
     ):
         runtime_types = (AsyncEpisodeRuntime, MultiEnvironmentRuntime)
         if not isinstance(runtime, runtime_types) and not callable(runtime):
@@ -62,7 +63,8 @@ class SimulatorLoop:
         self._thread: Thread | None = None
         self._startup_error: Exception | None = None
         self._last_error: str | None = None
-        self._auto_tick = True
+        self._manual_step = manual_step
+        self._auto_tick = not manual_step
 
     @property
     def running(self) -> bool:
@@ -212,6 +214,8 @@ class SimulatorLoop:
             result["canonical_group_dims"] = runtime.command_group_dims
             result["num_envs"] = 1 if coordinator is None else coordinator.num_envs
             result["env_index"] = env_index
+            if self._manual_step:
+                result.update(manual_step=True, physics_dt_s=runtime.physics_dt)
             return result
         if operation == "reset":
             if coordinator is not None:
@@ -225,13 +229,24 @@ class SimulatorLoop:
                     recording_directory=payload.get("recording_directory"),
                 ).to_dict()
             self._last_error = None
-            self._auto_tick = True
+            self._auto_tick = not self._manual_step
             return result
 
         expected_episode = payload.pop("expected_episode", None)
         if operation == "safe_hold" and coordinator is not None and payload.get("release_owner"):
             coordinator.release_environment(env_index, payload["session_id"])
         self._ensure_episode(expected_episode, runtime)
+        if operation == "advance":
+            steps = payload["steps"]
+            if not self._manual_step or coordinator is not None:
+                raise ValueError("explicit stepping requires a single manual-step runtime")
+            if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 1000:
+                raise ValueError("advance requires 1..1000 physical steps")
+            for _ in range(steps):
+                if runtime.state not in self.ACTIVE_STATES:
+                    break
+                self._tick_once()
+            return runtime.info().to_dict()
         if coordinator is not None and coordinator.preparation_error is not None and operation != "safe_hold":
             if coordinator.preparation_exception is not None:
                 raise coordinator.preparation_exception

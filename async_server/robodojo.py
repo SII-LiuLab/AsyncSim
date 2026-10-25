@@ -173,10 +173,14 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
                 raise UnstableLayoutError(str(exc)) from exc
             self.robot_manager.set_origin_endpose()
             self.robot_manager.set_robot_init_state()
+            after_reset = getattr(self, "after_eval_reset", None)
+            if callable(after_reset):
+                after_reset()
 
         def _setup_saved_scene(self) -> None:
             indices = list(range(self.num_envs))
-            self.scene_manager.apply_saved_poses(env_idx_list=indices)
+            if not getattr(self, "reset_prepares_layout", False):
+                self.scene_manager.apply_saved_poses(env_idx_list=indices)
             invalid = [index for index in indices if not bool(self.scene_manager.layout_manager.layout_valid[index])]
             for index in invalid:
                 self.success[index] = False
@@ -185,6 +189,8 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
             unstable = sorted(set(int(index) for index in unstable_envs if int(index) < self.num_envs))
             if not success or unstable or invalid:
                 raise UnStableError(f"saved scene is unstable; unstable_envs={unstable}, invalid_layout_envs={invalid}")
+            if getattr(self, "reset_prepares_layout", False):
+                return
             for _ in range(10):
                 self.render()
             for step_index in range(200):

@@ -161,6 +161,28 @@ def configuration(chunk_steps=30, alignment="episode"):
 
 
 class ManiMuxControlTimingTests(unittest.TestCase):
+    def test_smooth_serial_wait_holds_last_command_using_the_real_executor_interface(self):
+        clock = WallClock()
+        client = RpcClient(clock)
+        config = configuration()
+        config["run"]["skip_unplanned_commands"] = False
+        config["executor"]["type"] = "smooth"
+        config["executor"]["smooth"]["tracking_mode"] = "braking"
+        runtime = AsyncSimRuntime(config, client=client, clock=clock)
+        runtime.start()
+        try:
+            # Feedback and the last emitted target intentionally differ. A gap must
+            # not relax the gripper or jump back to measured arm coordinates.
+            held = {name: np.array([.1, .5]) for name in client.episode.command_group_dims}
+            runtime._last_command = held
+            runtime.execute(runtime.observe())
+            client.advance(1)
+            for name, expected in held.items():
+                np.testing.assert_array_equal(client.applied[-1][0].groups[name], expected)
+            self.assertEqual(client.applied[-1][0].plan_id, "hold")
+        finally:
+            runtime.close()
+
     def test_every_chunk_target_is_applied_with_physics_running_during_inference(self):
         for chunk_steps in (30, 32):
             for alignment in ("episode", "plan"):

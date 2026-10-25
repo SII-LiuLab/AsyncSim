@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import math
 
 
-
 @dataclass(frozen=True, slots=True)
 class StreamEvent:
     stream: str
@@ -42,7 +41,8 @@ class StreamScheduler:
             interval = self._intervals[stream_name]
             next_due = self._next_due[stream_name]
             while next_due <= sim_ts + 1e-12:
-                events.append(StreamEvent(stream=stream_name, capture_ts=next_due))
+                # The roundoff tolerance must never produce a packet from the future.
+                events.append(StreamEvent(stream=stream_name, capture_ts=min(next_due, sim_ts)))
                 next_due += interval
                 if len(events) >= self.max_events_per_tick:
                     raise RuntimeError("stream scheduler exceeded max_events_per_tick")

@@ -18,6 +18,7 @@ OPERATIONS = frozenset(
         "submit_command",
         "get_metrics",
         "get_result",
+        "advance",
         "close",
     }
 )

@@ -80,6 +80,7 @@ class WebSocketTransport:
         port: int = 8765,
         max_size: int = 64 * 1024 * 1024,
         ping_timeout_s: float = 20.0,
+        compression: str | None = "deflate",
     ):
         if not math.isfinite(ping_timeout_s) or ping_timeout_s <= 0:
             raise ValueError("ping_timeout_s must be finite and greater than zero")
@@ -88,6 +89,7 @@ class WebSocketTransport:
         self.port = port
         self.max_size = max_size
         self.ping_timeout_s = float(ping_timeout_s)
+        self.compression = compression
         self._server: Server | None = None
 
     @property
@@ -106,6 +108,7 @@ class WebSocketTransport:
         self._server = await serve(
             self._handle_connection, self.host, self.port,
             max_size=self.max_size, ping_timeout=self.ping_timeout_s,
+            compression=self.compression,
         )
 
     async def close(self) -> None:

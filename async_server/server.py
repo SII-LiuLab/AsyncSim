@@ -152,12 +152,26 @@ class AsyncSimServer:
             streams = self._streams(payload.get("streams"))
             for stream in streams:
                 session.require_subscription(stream)
-            return call(
+            known = payload.get("known_payloads", {})
+            if not isinstance(known, dict) or any(
+                stream not in streams or type(seq) is not int or seq < 0
+                for stream, seq in known.items()
+            ):
+                raise ProtocolError("known_payloads must map requested streams to sequence numbers")
+            result = call(
                 "read_snapshot",
                 expected_episode=episode_id,
                 streams=streams,
                 sim_ts=self._optional_timestamp(payload.get("sim_ts"), "sim_ts"),
             )
+            for stream, entry in result["packets"].items():
+                packet = entry["packet"]
+                if packet is not None and known.get(stream) == packet["seq"]:
+                    packet.pop("payload")
+                    packet["payload_unchanged"] = True
+            return result
+        if request.op == "advance":
+            return call("advance", expected_episode=session.require_episode(), steps=payload.get("steps"))
         if request.op == "submit_command":
             episode_id = session.require_episode()
             command = CanonicalCommand.from_dict(payload.get("command"))
