@@ -3,4 +3,5 @@
 	url = git@github.com:2306nian/RoboDojo.git
 [submodule "manimux"]
 	path = manimux
-	url = git@github.com:SII-LiuLab/manimux.git
+	url = git@github.com:Melatonin-Amos/manimux.git
+	branch = asyncsim-yiyang

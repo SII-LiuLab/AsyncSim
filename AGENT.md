@@ -5,7 +5,7 @@
 - 按用户 2026-10-25 的最新授权，本仓库仅向 `SII-LiuLab/AsyncSim` 的 `yiyang` 分支发布更新。
 - 禁止推送 `main`、`master`、其他分支或标签；禁止强推、改写远程历史及删除远程分支。
 - `yiyang` 的后续更新使用普通快进推送。提交前检查工作区、子模块和测试，推送后核对远程提交。
-- ManiMux 子模块仅允许向 `SII-LiuLab/manimux` 的 `asyncsim-yiyang` 分支普通快进推送；先验证该分支可获取，再更新父仓库引用。其他子模块保持只读远程。
+- ManiMux 子模块仅允许向 `Melatonin-Amos/manimux` fork 的 `asyncsim-yiyang` 分支普通快进推送；`SII-LiuLab/manimux` 保持只读远程。先验证 fork 分支可获取，再更新父仓库的子模块 URL 和提交引用。其他子模块保持只读远程。
 
 ## 周报归档约定
 
