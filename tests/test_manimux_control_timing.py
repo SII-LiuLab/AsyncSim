@@ -175,6 +175,7 @@ class ManiMuxControlTimingTests(unittest.TestCase):
             # not relax the gripper or jump back to measured arm coordinates.
             held = {name: np.array([.1, .5]) for name in client.episode.command_group_dims}
             runtime._last_command = held
+            runtime.executor.reset(type(runtime.observe().state)(held, clock.now_ns(), 0))
             runtime.execute(runtime.observe())
             client.advance(1)
             for name, expected in held.items():
@@ -182,6 +183,65 @@ class ManiMuxControlTimingTests(unittest.TestCase):
             self.assertEqual(client.applied[-1][0].plan_id, "hold")
         finally:
             runtime.close()
+
+    def test_smooth_serial_gap_brakes_without_clearing_command_velocity(self):
+        clock = WallClock()
+        client = RpcClient(clock)
+        config = configuration()
+        config["run"]["skip_unplanned_commands"] = False
+        config["executor"]["type"] = "smooth"
+        smooth = config["executor"]["smooth"]
+        smooth.update(tracking_mode="braking", max_velocity=1.5, max_acceleration=5.)
+        runtime = AsyncSimRuntime(config, client=client, clock=clock)
+        runtime.start()
+        try:
+            held = {name: np.array([.1, .5]) for name in client.episode.command_group_dims}
+            runtime._last_command = held
+            runtime.executor.reset(type(runtime.observe().state)(held, clock.now_ns(), 0))
+            runtime.executor._previous_velocity = {
+                name: np.array([.8, 0.]) for name in held
+            }
+            previous, velocity = .1, .8
+            for _ in range(8):
+                runtime.execute(runtime.observe())
+                client.advance(1)
+                current = next(iter(runtime._last_command.values()))[0]
+                actual = (current - previous) / .04
+                self.assertLessEqual(abs(actual - velocity), 5. * .04 + 1e-12)
+                self.assertGreaterEqual(actual, -1e-12)
+                for group in runtime._last_command.values():
+                    self.assertEqual(group[1], .5)
+                previous, velocity = current, actual
+            self.assertAlmostEqual(velocity, 0.)
+        finally:
+            runtime.close()
+
+    def test_smooth_inference_hold_preserves_a_captured_release(self):
+        from manimux.runtime.executors.smooth import SmoothExecutor, smooth_parameters
+        from manimux.types import ActionHorizon, RobotState
+
+        executor = SmoothExecutor(smooth_parameters(
+            tracking_mode="braking",
+            gripper={"mode": "continuous", "group_indices": {"arm": 6}},
+            release_guard={"mode": "latched_release", "kinematics": "yam",
+                           "position_tolerance_m": .005},
+        ), .01)
+        measured = np.array([0., 0., 0., 0., 0., 0., .2])
+        target = measured.copy()
+        target[1], target[6] = .3, 1.
+        state = RobotState({"arm": measured}, 0, 0)
+        executor.reset(state)
+        reference = ActionHorizon(
+            0, 10000000, "release-before-gap", {"arm": np.stack([target, target])},
+            tracking_groups={"arm": target},
+        )
+        command = executor.step(0, state, reference)
+        self.assertTrue(executor.has_pending_release)
+        held = executor.hold(10000000, RobotState(command.groups, 10000000, 1))
+        self.assertTrue(executor.has_pending_release)
+        self.assertEqual(held.groups["arm"][6], .2)
+        executor.step(20000000, state, reference)
+        self.assertEqual(executor.gripper_diagnostics["arm"]["release_plan_id"], "release-before-gap")
 
     def test_every_chunk_target_is_applied_with_physics_running_during_inference(self):
         for chunk_steps in (30, 32):

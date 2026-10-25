@@ -1,6 +1,7 @@
 """Exact task cadence and controlled response timing, without Isaac or model assets."""
 
 from pathlib import Path
+from itertools import product
 import tempfile
 import time
 from types import SimpleNamespace
@@ -26,9 +27,14 @@ class JointFixture:
 
     def infer(self, request):
         time.sleep(0.01)
+        # Make decoded commands depend on the actual image, so a stale/empty
+        # request cannot pass a control-clock-only comparison.
+        image = request.observation.frames["head"].data
+        np.testing.assert_array_equal(image, np.full_like(image, image[0, 0, 0]))
+        visual_offset = float(image[0, 0, 0]) / 1000
         return {
             "format": "joint",
-            "actions": {name: np.tile(value, (50, 1)) for name, value in request.observation.state.groups.items()},
+            "actions": {name: np.tile(value + visual_offset, (50, 1)) for name, value in request.observation.state.groups.items()},
         }
 
     def capabilities(self):
@@ -178,91 +184,105 @@ class ControlledResponseTests(unittest.TestCase):
         from manimux.runtime.asyncsim import AsyncSimRuntime
 
         source = Path(__file__).parents[1] / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
-        for strategy in ("serial", "async", "rtc"):
-            for frames in (0, 1):
-                with self.subTest(strategy=strategy, frames=frames), tempfile.TemporaryDirectory() as directory:
-                    runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.002)
-                    runtime.register_stream(
-                        "proprio.joint_state",
-                        100,
-                        lambda *_args: {
-                            0: {"left_joints": [0.0, 0.0], "right_joints": [0.0, 0.0]},
-                        },
-                    )
-                    runtime.register_stream(
-                        "camera.head.rgb",
-                        30,
-                        lambda *_args: {
-                            0: np.zeros((2, 2, 3), dtype=np.uint8),
-                        },
-                    )
-                    runtime.set_command_handlers({"left_arm": 2, "right_arm": 2}, lambda _command: None)
+        parents = {}
+        for strategy, frames, sparse_vision in product(("serial", "async", "rtc"), (0, 1), (False, True)):
+            with self.subTest(strategy=strategy, frames=frames, sparse=sparse_vision), tempfile.TemporaryDirectory() as directory:
+                runtime = AsyncEpisodeRuntime(clock=DeterministicClock(), physics_dt=0.002)
+                runtime.register_stream(
+                    "proprio.joint_state",
+                    100,
+                    lambda *_args: {
+                        0: {"left_joints": [0.0, 0.0], "right_joints": [0.0, 0.0]},
+                    },
+                )
+                runtime.register_stream(
+                    "camera.head.rgb",
+                    30,
+                    lambda _name, ts: {
+                        0: np.full((64, 96, 3), round(ts * 100) % 256, dtype=np.uint8),
+                    },
+                )
+                runtime.set_command_handlers({"left_arm": 2, "right_arm": 2}, lambda _command: None)
 
-                    def physics(sim_ts, dt):
-                        if sim_ts >= 2.5 - 1e-9:
-                            runtime.mark_done(True)
+                def physics(sim_ts, dt):
+                    if sim_ts >= 2.5 - 1e-9:
+                        runtime.mark_done(True)
 
-                    runtime.set_physics_handler(physics)
-                    runtime.set_result_provider(lambda: {"success_rate": 1.0})
-                    loop = SimulatorLoop(runtime, manual_step=True)
-                    loop.start()
-                    network = WebSocketTransportThread(
-                        WebSocketTransport(AsyncSimServer(loop), port=0, compression=None)
+                runtime.set_physics_handler(physics)
+                runtime.set_result_provider(lambda: {"success_rate": 1.0})
+                loop = SimulatorLoop(runtime, manual_step=True)
+                loop.start()
+                network = WebSocketTransportThread(
+                    WebSocketTransport(AsyncSimServer(loop), port=0, compression=None)
+                )
+                network.start()
+                try:
+                    raw = yaml.safe_load(source.read_text())
+                    raw["run"].update(simulation_time_timeline=True, skip_unplanned_commands=False)
+                    raw["robot"]["control_hz"] = 100
+                    raw["robot"]["options"].update(
+                        endpoint=network.uri,
+                        command_ttl_s=1,
+                        simulation_response_delay_s=frames / 30,
+                        websocket_compression=None,
+                        cache_snapshot_payloads=True,
+                        inference_only_vision=sparse_vision,
                     )
-                    network.start()
+                    raw["policy"].update(action_dt_s=1 / 30, horizon_policy_steps=50, inference_delay_s=0.01)
+                    raw["policy"]["worker"] = "tests.test_quantized_evaluation:build_model"
+                    raw["policy"]["adapter"]["type"] = "manimux.policy_adapter.joint:JointAdapter"
+                    raw["inference"].update(
+                        algorithm=strategy,
+                        inference_schedule="serial" if strategy == "serial" else "single_inflight",
+                        chunk_policy_steps=32,
+                        max_chunk_policy_steps=None if strategy == "rtc" else 32,
+                        action_start_mode="first_step_when_ready" if strategy == "serial" else "drop_infer_latency",
+                    )
+                    if strategy == "rtc":
+                        raw["inference"]["rtc"] = {
+                            "beta": 10, "initial_delay_policy_steps": None,
+                            "min_execute_policy_steps": 32,
+                        }
+                    path = Path(directory) / "config.yaml"
+                    path.write_text(yaml.safe_dump(raw))
+                    controller = AsyncSimRuntime(load_config(path))
                     try:
-                        raw = yaml.safe_load(source.read_text())
-                        raw["run"].update(simulation_time_timeline=True, skip_unplanned_commands=False)
-                        raw["robot"]["control_hz"] = 100
-                        raw["robot"]["options"].update(
-                            endpoint=network.uri,
-                            command_ttl_s=1,
-                            simulation_response_delay_s=frames / 30,
-                            websocket_compression=None,
-                            cache_snapshot_payloads=True,
-                        )
-                        raw["policy"].update(action_dt_s=1 / 30, horizon_policy_steps=50, inference_delay_s=0.01)
-                        raw["policy"]["worker"] = "tests.test_quantized_evaluation:build_model"
-                        raw["policy"]["adapter"]["type"] = "manimux.policy_adapter.joint:JointAdapter"
-                        raw["inference"].update(
-                            algorithm=strategy,
-                            inference_schedule="serial" if strategy == "serial" else "single_inflight",
-                            chunk_policy_steps=32,
-                            max_chunk_policy_steps=None if strategy == "rtc" else 32,
-                            action_start_mode="first_step_when_ready" if strategy == "serial" else "drop_infer_latency",
-                        )
-                        if strategy == "rtc":
-                            raw["inference"]["rtc"] = {
-                                "beta": 10, "initial_delay_policy_steps": None,
-                                "min_execute_policy_steps": 32,
-                            }
-                        path = Path(directory) / "config.yaml"
-                        path.write_text(yaml.safe_dump(raw))
-                        controller = AsyncSimRuntime(load_config(path))
-                        try:
-                            result = controller.run_policy(max_steps=400, timeout_s=8)
-                        except TimeoutError as error:
-                            error.add_note(f"server={runtime.info()} snapshots={controller._snapshot_audit[-1:]}")
-                            raise
-                        self.assertEqual(result["asyncsim_result"]["state"], "succeeded")
-                        self.assertAlmostEqual(result["asyncsim_result"]["sim_ts"], 2.5)
-                        events = result["audit"]["manimux_events"]
-                        releases = [e for e in events if e["kind"] == "virtual_response"]
-                        requests = {e["request_seq"]: e for e in events if e["kind"] == "inference_submitted"}
-                        self.assertGreater(len(releases), 0)
-                        for event in releases:
-                            requested = requests[event["request_seq"]]["observation_time_ns"]
-                            self.assertGreaterEqual(event["simulation_finished_ns"] - requested, frames * 1e9 / 30 - 1)
-                        self.assertEqual(result["rejected_plans"], 0, result["rejection_reasons"][:3])
-                        self.assertGreaterEqual(result["accepted_plans"], 3)
-                        if strategy == "rtc":
-                            stamps = [row["request_time_ns"] for row in requests.values()]
-                            self.assertTrue(all(
-                                gap >= 32 * 1e9 / 30 - 2e6
-                                for gap in np.diff(stamps)
-                            ), stamps)
-                        acks = result["command_acks"]
-                        self.assertEqual([e["control_slot"] for e in acks], list(range(len(acks))))
-                    finally:
-                        network.close()
-                        loop.close()
+                        result = controller.run_policy(max_steps=400, timeout_s=8)
+                    except TimeoutError as error:
+                        error.add_note(f"server={runtime.info()} snapshots={controller._snapshot_audit[-1:]}")
+                        raise
+                    self.assertEqual(result["asyncsim_result"]["state"], "succeeded")
+                    self.assertAlmostEqual(result["asyncsim_result"]["sim_ts"], 2.5)
+                    events = result["audit"]["manimux_events"]
+                    releases = [e for e in events if e["kind"] == "virtual_response"]
+                    requests = {e["request_seq"]: e for e in events if e["kind"] == "inference_submitted"}
+                    self.assertGreater(len(releases), 0)
+                    for event in releases:
+                        requested = requests[event["request_seq"]]["observation_time_ns"]
+                        self.assertGreaterEqual(event["simulation_finished_ns"] - requested, frames * 1e9 / 30 - 1)
+                    self.assertEqual(result["rejected_plans"], 0, result["rejection_reasons"][:3])
+                    self.assertGreaterEqual(result["accepted_plans"], 3)
+                    if strategy == "rtc":
+                        stamps = [row["request_time_ns"] for row in requests.values()]
+                        self.assertTrue(all(
+                            gap >= 32 * 1e9 / 30 - 2e6
+                            for gap in np.diff(stamps)
+                        ), stamps)
+                    acks = result["command_acks"]
+                    self.assertEqual([e["control_slot"] for e in acks], list(range(len(acks))))
+                    signature = {
+                        "requests": [row["request_time_ns"] - controller._timeline_origin_ns for row in requests.values()],
+                        "commands": [(row["issued_sim_ts"], row["control_slot"]) for row in acks],
+                        "plans": [row["groups"] for row in events if row["kind"] == "plan_committed"],
+                        "produced": {name: row["produced"] for name, row in result["asyncsim_metrics"]["runtime"]["streams"].items()},
+                    }
+                    size = result["transport"]["wire_received_bytes"]
+                    if sparse_vision:
+                        expected, parent_bytes = parents[strategy, frames]
+                        self.assertEqual(signature, expected)
+                        self.assertLess(size, parent_bytes / 2)
+                    else:
+                        parents[strategy, frames] = signature, size
+                finally:
+                    network.close()
+                    loop.close()
