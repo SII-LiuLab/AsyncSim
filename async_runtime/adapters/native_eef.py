@@ -104,11 +104,13 @@ class NativeEEFActionAdapter(ActionAdapter):
 
     def execution_progress(self):
         current = self.records[-1] if self.records else {}
-        return {"physics_step_id":int(self.env.sim._sim_step_counter),
+        sim = getattr(self.env, "sim", None)
+        return {"physics_ready": sim is not None,
+                "physics_step_id": None if sim is None else int(sim._sim_step_counter),
                 "command_seq":current.get("command_seq"),
                 "interpolation_tick":current.get("executed_interpolation_ticks", 0),
                 "interpolation_ticks":current.get("native_interpolation_ticks", 0),
-                "action_completed":self.ready_for_command()}
+                "action_completed":sim is not None and self.ready_for_command()}
 
     def release_command(self):
         super().release_command()
