@@ -9,6 +9,7 @@ import itertools
 import math
 from typing import Any
 
+from async_runtime.action_chunk import ActionChunkBuffer, CanonicalActionChunk
 from async_runtime.canonical_command import CanonicalCommand, CommandBuffer
 from async_runtime.clock import DeterministicClock, SimClock
 from async_runtime.latency import LatencyModel
@@ -61,6 +62,10 @@ class AsyncEpisodeRuntime:
         self.command_delay_s = float(command_delay_s)
         self.stream_scheduler = StreamScheduler()
         self.command_buffer = CommandBuffer()
+        self.action_chunks = ActionChunkBuffer()
+        self._chunk_mode = False
+        self._chunk_action_dt_s: float | None = None
+        self._command_progress: Callable[[], dict] | None = None
         self.metrics_recorder = MetricsRecorder()
         self.state = EpisodeState.CREATED
         self.episode_id: str | None = None
@@ -79,8 +84,10 @@ class AsyncEpisodeRuntime:
         self._seq_by_stream: dict[str, int] = {}
         self._last_applied_seq: int | None = None
         self._command_group_dims: dict[str, int] = {}
+        self.command_action_space = "joint_position"
         self._command_handler: CommandHandler | None = None
         self._command_release: ActionReleaseHandler | None = None
+        self._command_ready: Callable[[], bool] | None = None
         self._last_command_applied: dict[str, Any] | None = None
 
     def set_command_handlers(
@@ -88,6 +95,11 @@ class AsyncEpisodeRuntime:
         group_dims: Mapping[str, int],
         apply: CommandHandler,
         release: ActionReleaseHandler | None = None,
+        *,
+        action_space: str = "joint_position",
+        ready: Callable[[], bool] | None = None,
+        chunk_action_dt_s: float | None = None,
+        progress: Callable[[], dict] | None = None,
     ) -> None:
         if self.state not in (EpisodeState.CREATED, EpisodeState.FINISHED):
             raise RuntimeError("command layout can only be configured outside an episode")
@@ -99,9 +111,26 @@ class AsyncEpisodeRuntime:
             raise ValueError("group_dims must map group names to positive dimensions")
         if not callable(apply) or (release is not None and not callable(release)):
             raise TypeError("command handlers must be callable")
+        if ready is not None and not callable(ready):
+            raise TypeError("command readiness handler must be callable or None")
+        if progress is not None and not callable(progress):
+            raise TypeError("command progress handler must be callable or None")
+        if chunk_action_dt_s is not None and (
+            ready is None or progress is None or isinstance(chunk_action_dt_s, bool)
+            or not math.isfinite(chunk_action_dt_s) or chunk_action_dt_s <= 0
+        ):
+            raise ValueError("chunk execution requires physical completion/progress callbacks and a positive action period")
+        if action_space not in {"joint_position", "eef_pose"}:
+            raise ValueError("unsupported command action space")
+        if action_space == "eef_pose" and any(dim != 8 for dim in group_dims.values()):
+            raise ValueError("eef_pose command groups must have dimension eight")
+        self.command_action_space = action_space
         self._command_group_dims = dict(group_dims)
         self._command_handler = apply
         self._command_release = release
+        self._command_ready = ready
+        self._chunk_action_dt_s = chunk_action_dt_s
+        self._command_progress = progress
 
     def register_stream(
         self,
@@ -186,6 +215,8 @@ class AsyncEpisodeRuntime:
         for latency in self._latency_models.values():
             latency.reset(seed)
         self.command_buffer.reset()
+        self.action_chunks.reset()
+        self._chunk_mode = False
         self._last_command_applied = None
         self.metrics_recorder.reset()
         self._last_applied_seq = None
@@ -232,6 +263,8 @@ class AsyncEpisodeRuntime:
 
     def complete_tick(self, sim_ts: float) -> list[StreamPacket]:
         """Capture and deliver streams after physics has advanced."""
+        if self._chunk_mode and self._command_ready():
+            self.action_chunks.complete_action(sim_ts)
         packets = []
         for event in self.stream_scheduler.tick(sim_ts):
             packet = self._capture(event.stream, event.capture_ts)
@@ -247,12 +280,16 @@ class AsyncEpisodeRuntime:
     def submit_command(self, command: CanonicalCommand) -> dict[str, Any]:
         self._require_episode()
         reason = "accepted"
-        if command.episode_id != self.episode_id:
+        if self._chunk_mode:
+            reason = "command_mode_conflict"
+        elif command.episode_id != self.episode_id:
             reason = "episode_mismatch"
         elif self.state not in (EpisodeState.READY, EpisodeState.RUNNING):
             reason = "episode_not_accepting_commands"
         elif self._command_handler is None:
             reason = "unsupported_command"
+        elif command.action_space != self.command_action_space:
+            reason = "action_space_mismatch"
         elif set(command.groups) != set(self._command_group_dims) or any(
             len(command.groups[name]) != dim for name, dim in self._command_group_dims.items()
         ):
@@ -275,6 +312,46 @@ class AsyncEpisodeRuntime:
             "plan_id": command.plan_id,
             "accepted": reason in ("accepted", "duplicate"),
             "reason": reason,
+        }
+
+    def submit_action_chunk(self, chunk: CanonicalActionChunk) -> dict[str, Any]:
+        self._require_episode()
+        command = chunk.first
+        if command.episode_id != self.episode_id:
+            reason = "episode_mismatch"
+        elif self.state not in (EpisodeState.READY, EpisodeState.RUNNING):
+            reason = "episode_not_accepting_commands"
+        elif self._chunk_action_dt_s is None:
+            reason = "unsupported_action_chunks"
+        elif not math.isclose(chunk.action_dt_s, self._chunk_action_dt_s, rel_tol=0, abs_tol=1e-9):
+            reason = "action_period_mismatch"
+        elif self.command_buffer.seen:
+            reason = "command_mode_conflict"
+        elif command.apply_after_sim_ts + self.command_delay_s >= command.expires_at_sim_ts:
+            reason = "expired"
+        elif command.action_space != self.command_action_space:
+            reason = "action_space_mismatch"
+        elif {k: len(v) for k, v in command.groups.items()} != self._command_group_dims:
+            reason = "group_mismatch"
+        else:
+            chunk = replace(chunk, commands=tuple(replace(
+                row, apply_after_sim_ts=row.apply_after_sim_ts + self.command_delay_s,
+            ) for row in chunk.commands))
+            reason = self.action_chunks.submit(chunk, self.clock.now())
+            if reason == "accepted":
+                self._chunk_mode = True
+                for _ in chunk.commands:
+                    self.metrics_recorder.record_command_submitted()
+        return {
+            "episode_id": command.episode_id, "plan_id": command.plan_id,
+            "command_seq": command.command_seq, "action_count": len(chunk.commands),
+            "accepted": reason in {"accepted", "duplicate"}, "reason": reason,
+        }
+
+    def action_chunk_status(self) -> dict[str, Any]:
+        return {
+            **self.action_chunks.status(), "enabled": self._chunk_action_dt_s is not None,
+            "feedback": {} if self._command_progress is None else self._command_progress(),
         }
 
     def read_snapshot(self, streams: tuple[str, ...], sim_ts: float | None = None) -> dict[str, Any]:
@@ -331,6 +408,7 @@ class AsyncEpisodeRuntime:
             self._command_release()
         self.command_buffer.pending.clear()
         self.command_buffer.held = None
+        self.action_chunks.cancel(self.clock.now())
         return self.info()
 
     def resume(self) -> EpisodeInfo:
@@ -369,6 +447,7 @@ class AsyncEpisodeRuntime:
                 "last_applied": self._last_command_applied,
             },
             "runtime": self.metrics_recorder.snapshot(),
+            "action_chunk": {**self.action_chunk_status(), "history": self.action_chunks.history},
         }
 
     def result(self) -> dict[str, Any]:
@@ -428,6 +507,21 @@ class AsyncEpisodeRuntime:
                     self.metrics_recorder.record_stream_dropped(stream, overflow_drops, reason="overflow")
 
     def _apply_due_command(self, sim_ts: float) -> None:
+        # A native action finishes its physical interpolation before any replacement.
+        if self._command_ready is not None and not self._command_ready():
+            return
+        if self._chunk_mode:
+            command = self.action_chunks.next_command(sim_ts)
+            if command is not None:
+                self._command_handler(command)
+                self.metrics_recorder.record_command_applied(command.issued_sim_ts, sim_ts)
+                self._last_applied_seq = command.command_seq
+                self._last_command_applied = {
+                    "command_seq": command.command_seq, "plan_id": command.plan_id,
+                    "issued_sim_ts": command.issued_sim_ts, "applied_sim_ts": sim_ts,
+                    "latency_s": sim_ts - command.issued_sim_ts,
+                }
+            return
         expired_before = self.command_buffer.expired
         command, expired_hold = self.command_buffer.tick(sim_ts)
         if self.command_buffer.expired > expired_before:

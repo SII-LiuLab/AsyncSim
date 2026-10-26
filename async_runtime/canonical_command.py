@@ -28,8 +28,8 @@ class CanonicalCommand:
             raise PacketValidationError("command_seq must be a non-negative integer")
         if not isinstance(self.plan_id, str) or not self.plan_id.strip():
             raise PacketValidationError("plan_id must be a non-empty string")
-        if self.action_space != "joint_position":
-            raise PacketValidationError("invalid_action_space: expected joint_position")
+        if self.action_space not in {"joint_position", "eef_pose"}:
+            raise PacketValidationError("invalid_action_space: expected joint_position or eef_pose")
         times = (self.issued_sim_ts, self.apply_after_sim_ts, self.expires_at_sim_ts)
         if any(isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0 for t in times):
             raise PacketValidationError("command timestamps must be finite non-negative numbers")
@@ -50,6 +50,12 @@ class CanonicalCommand:
             if not vector or any(isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) for v in vector):
                 raise PacketValidationError(f"group {name!r} must contain finite numeric values")
             groups[name] = tuple(float(v) for v in vector)
+            if self.action_space == "eef_pose":
+                if len(vector) != 8:
+                    raise PacketValidationError("eef_pose requires xyz, quaternion wxyz and scalar gripper")
+                norm = math.sqrt(sum(v * v for v in vector[3:7]))
+                if not math.isclose(norm, 1.0, abs_tol=1e-3):
+                    raise PacketValidationError("eef_pose requires a unit quaternion")
         object.__setattr__(self, "groups", groups)
 
     @classmethod

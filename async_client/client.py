@@ -136,6 +136,10 @@ class AsyncSimClient:
             payload["sim_ts"] = sim_ts
         return await self.request("read_snapshot", payload)
 
+    async def submit_action_chunk(self, chunk: Any) -> dict[str, Any]:
+        packet = chunk.to_dict() if hasattr(chunk, "to_dict") else chunk
+        return await self.request("submit_action_chunk", {"chunk": packet})
+
     async def submit_command(
         self, command: CanonicalCommand | Mapping[str, Any], *, request_id: str | None = None
     ) -> dict[str, Any]:

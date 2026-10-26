@@ -9,6 +9,7 @@ from threading import Event, Thread, current_thread
 import time
 from typing import Any
 
+from async_runtime.action_chunk import CanonicalActionChunk
 from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
 from async_runtime.multi_environment import MultiEnvironmentRuntime
@@ -210,6 +211,8 @@ class SimulatorLoop:
                 last_error=last_error,
             ).to_dict()
             result["canonical_group_dims"] = runtime.command_group_dims
+            result["command_action_space"] = runtime.command_action_space
+            result["action_chunk"] = runtime.action_chunk_status()
             result["num_envs"] = 1 if coordinator is None else coordinator.num_envs
             result["env_index"] = env_index
             return result
@@ -257,6 +260,11 @@ class SimulatorLoop:
             if not isinstance(command, CanonicalCommand):
                 raise TypeError("command must be a CanonicalCommand")
             return runtime.submit_command(command)
+        if operation == "submit_action_chunk":
+            chunk = payload["chunk"]
+            if not isinstance(chunk, CanonicalActionChunk):
+                raise TypeError("chunk must be a CanonicalActionChunk")
+            return runtime.submit_action_chunk(chunk)
         if operation == "get_metrics":
             return runtime.metrics()
         if operation == "get_result":

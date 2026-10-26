@@ -11,6 +11,7 @@ from pathlib import Path
 import signal
 from typing import Any
 
+from async_runtime.action_chunk import CanonicalActionChunk
 from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.packet import PacketValidationError
 from async_server.errors import UnstableLayoutError
@@ -166,6 +167,12 @@ class AsyncSimServer:
                     f"command episode {command.episode_id!r} does not match session episode {episode_id!r}"
                 )
             return call("submit_command", expected_episode=episode_id, command=command)
+        if request.op == "submit_action_chunk":
+            episode_id = session.require_episode()
+            chunk = CanonicalActionChunk.from_dict(payload.get("chunk"))
+            if chunk.first.episode_id != episode_id:
+                raise EpisodeMismatchError("chunk belongs to another episode")
+            return call("submit_action_chunk", expected_episode=episode_id, chunk=chunk)
         if request.op == "get_metrics":
             return call("get_metrics", expected_episode=session.require_episode())
         if request.op == "get_result":

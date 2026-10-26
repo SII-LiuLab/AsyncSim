@@ -16,6 +16,7 @@ OPERATIONS = frozenset(
         "get_latest",
         "read_snapshot",
         "submit_command",
+        "submit_action_chunk",
         "get_metrics",
         "get_result",
         "close",
