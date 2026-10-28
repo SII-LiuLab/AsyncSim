@@ -20,6 +20,12 @@ OPERATIONS = frozenset(
         "get_metrics",
         "get_result",
         "close",
+        "group_prepare",
+        "group_start",
+        "env_bind",
+        "handoff_begin",
+        "handoff_forwarded",
+        "handoff_fail",
     }
 )
 

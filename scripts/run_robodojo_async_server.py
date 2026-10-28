@@ -27,8 +27,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--env-cfg", default="arx_x5")
     parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/manimux_zero_delay.yml")
     parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
-    parser.add_argument("--num-envs", type=int, choices=(1,), default=1)
-    parser.add_argument("--control-chain", choices=("joint", "motor"), default="joint",
+    parser.add_argument("--topology", choices=("single", "multi_physics_scene"), default="single")
+    parser.add_argument("--num-envs", type=int, default=1)
+    parser.add_argument("--scene-dynamics", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--handoff-timeout", type=float, default=10.0)
+    parser.add_argument("--control-chain", choices=("joint", "motor", "native_joint", "native_eef"), default="joint",
                         help="motor applies physical targets already planned by the client")
     parser.add_argument("--export-motor-config", type=Path,
                         help="write robot metadata for the client's isolated IK worker")
@@ -53,8 +56,13 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
     from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
     profile = load_profile(args.profile)
-    if args.num_envs != 1:
+    scheduled = args.topology == "multi_physics_scene"
+    if args.num_envs < 1:
+        raise ValueError("--num-envs must be positive")
+    if args.num_envs != 1 and not scheduled:
         raise ValueError("AsyncSim supports only --num-envs 1")
+    if args.control_chain.startswith("native_") and not scheduled:
+        raise ValueError("this launcher exposes native control only in scheduled mode")
     if args.export_motor_config is not None and args.control_chain != "motor":
         raise ValueError("--export-motor-config requires --control-chain motor")
 
@@ -66,11 +74,17 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                 num_envs=args.num_envs,
                 device_id=args.device_id,
                 eval_seed=args.eval_seed,
+                topology=args.topology,
             )
-            if args.control_chain == "motor":
+            if args.control_chain in {"motor", "native_joint"}:
                 for robot in config.robot.robots:
                     robot.need_planner = False
-            env = create_async_robodojo_env(config, simulation_app)
+            if scheduled:
+                from async_runtime.adapters.scheduled_env import ScheduledRoboDojoMixin
+                env = create_async_robodojo_env(config, simulation_app, environment_mixin=ScheduledRoboDojoMixin,
+                                               gpu_dynamics=args.scene_dynamics == "gpu")
+            else:
+                env = create_async_robodojo_env(config, simulation_app)
             if args.export_motor_config is not None:
                 from async_runtime.adapters.motor_joint_mapper import motor_control_config
 
@@ -78,6 +92,10 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                 args.export_motor_config.write_text(
                     json.dumps(motor_control_config(env.robot_manager, sys.executable), indent=2) + "\n",
                 )
+            if scheduled:
+                from async_benchmark.scheduled_robodojo_runtime import ScheduledRoboDojoRuntime
+                return ScheduledRoboDojoRuntime(env, profile, control_chain=args.control_chain,
+                                               handoff_timeout_s=args.handoff_timeout)
             bundle = build_robodojo_runtime(
                 env, profile, seed_transform=layout_seed_batch, control_chain=args.control_chain,
             )
@@ -86,7 +104,11 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
             traceback.print_exc()
             raise
 
-    simulator = SimulatorLoop(
+    loop_type = SimulatorLoop
+    if scheduled:
+        from async_server.scheduled_runtime import ScheduledSimulatorLoop
+        loop_type = ScheduledSimulatorLoop
+    simulator = loop_type(
         runtime_factory,
         tick_interval_s=args.tick_interval,
         command_timeout_s=args.startup_timeout,
