@@ -4,6 +4,15 @@
 XPolicyLab 策略服务拆成独立边界。Isaac 环境的创建、reset、physics step 和 close
 都在仿真进程主线程执行；WebSocket 网络循环运行在独立线程；策略服务运行在另一进程。
 
+## 后续实验基准任务集
+
+2026-10-26 用户确认的基准任务集记录于
+[robodojo_followup_baseline.json](../async_config/task_sets/robodojo_followup_baseline.json)，
+共 27 个任务。以当天 16:22 的 OpenWAM 结果筛选同步总成功率大于 5% 的任务，
+再额外排除 `pack_objects_into_box`。成功率使用各模式全部有效 eval，不取配对布局交集。
+`make_toast` 和 `pour_liquid_into_cup` 虽然参考快照中的异步评测尚未完成，仍属于此任务集。
+此名单用于后续实验的任务选择，不会自动修改或重启正在运行的实验。
+
 ## 环境与 assets
 
 先确认宿主机能够访问 NVIDIA 驱动，再激活已经安装 Isaac Lab 与 RoboDojo 的环境：

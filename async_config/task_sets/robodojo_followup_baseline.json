@@ -1,0 +1,51 @@
+{
+  "name": "robodojo_followup_baseline",
+  "adopted_on": "2026-10-26",
+  "purpose": "User-approved task set for subsequent experiments; recording this set does not launch jobs or change active campaigns.",
+  "selection": {
+    "reference_model": "openwam",
+    "reference_snapshot": "async_eval_result/native_comparison_20261026_162221/comparison.json",
+    "reference_checked_at": "2026-10-26T16:22:34+08:00",
+    "success_rate_denominator": "All valid evaluations in each mode independently, not the intersection of paired layouts.",
+    "native_sync_success_percent_greater_than": 5.0,
+    "explicitly_excluded_tasks": [
+      "pack_objects_into_box"
+    ],
+    "reference_catalog_excluded_tasks": [
+      "make_toast_random"
+    ]
+  },
+  "reference_pending_tasks": {
+    "make_toast": "Async evaluation incomplete at the reference snapshot; retained in the task set.",
+    "pour_liquid_into_cup": "Async evaluation not started at the reference snapshot; retained in the task set."
+  },
+  "tasks": [
+    "put_bottles_into_dustbin",
+    "play_tic_tac_toe",
+    "stack_blocks",
+    "build_tower",
+    "fold_clothes",
+    "pour_balls_into_vase",
+    "insert_tubes",
+    "store_laptop_and_headphones",
+    "match_and_pick_from_conveyor",
+    "stack_bowls",
+    "hang_mugs",
+    "sort_nesting_dolls_by_size",
+    "fasten_screws",
+    "organize_table",
+    "fold_clothes_random",
+    "swap_blocks",
+    "store_laptop_and_headphones_random",
+    "deposit_coin",
+    "general_pickup",
+    "make_toast",
+    "plug_in_charger",
+    "fill_pen_holder",
+    "pour_liquid_into_cup_random",
+    "stack_bowls_random",
+    "cover_blocks",
+    "make_kong",
+    "pour_liquid_into_cup"
+  ]
+}
