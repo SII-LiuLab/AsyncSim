@@ -230,6 +230,36 @@ class ControllerTests(unittest.TestCase):
         self.control.sample(56_000_000, fresh, source(), second.groups)
         self.assertEqual(self.control.samples[-1]["interpolation_tick"], 4)
 
+    def test_same_plan_rows_use_env_bound_identity_and_measured_seed(self):
+        peer_planner = Planner()
+        peer = RoboDojoMotorController(self.config, planner=peer_planner)
+        self.control.bind_identity(0, "ep0", 1, cuda_visible_devices="2")
+        peer.bind_identity(1, "ep1", 1, cuda_visible_devices="3")
+        peer_state = RobotState({name: [.3] * 6 + [.02, -.017] for name in measured()}, 0, 1)
+        self.control.sample(0, self.state, source("same"), self.held)
+        peer.sample(0, peer_state, source("same"), peer_state.groups)
+        self.assertEqual(self.planner.jobs[0]["identity"]["env_index"], 0)
+        self.assertEqual(peer_planner.jobs[0]["identity"]["env_index"], 1)
+        self.assertNotEqual(self.planner.jobs[0]["measured"], peer_planner.jobs[0]["measured"])
+        self.assertEqual(self.control.config["cuda_visible_devices"], "2")
+        self.assertEqual(peer.config["cuda_visible_devices"], "3")
+
+    def test_reset_discards_old_ik_even_with_same_plan_and_row(self):
+        self.control.bind_identity(0, "ep", 1)
+        self.control.sample(0, self.state, source("same"), self.held)
+        old = decode_job(self.planner.decoder, robots(), deepcopy(self.planner.jobs[0]))
+        self.control.reset()
+        self.planner.pending = None
+        self.control.sample(0, self.state, source("same"), self.held)
+        fresh = decode_job(self.planner.decoder, robots(), deepcopy(self.planner.jobs[-1]))
+        self.assertNotEqual(old["identity"], fresh["identity"])
+        with patch.object(self.planner, "poll", side_effect=[old, fresh]):
+            self.control.sample(4_000_000, self.state, source("same"), self.held)
+            self.assertIsNone(self.control.current)
+            self.assertEqual(self.control.events[-1]["kind"], "stale_ik_discarded")
+            self.control.sample(8_000_000, self.state, source("same"), self.held)
+        self.assertEqual(self.control.current["identity"], fresh["identity"])
+
     def test_late_results_and_previous_plan_are_never_executed(self):
         self.planner.ready = False
         self.control.sample(0, self.state, source(), self.held)
