@@ -89,6 +89,8 @@ class AsyncEpisodeRuntime:
         self._command_release: ActionReleaseHandler | None = None
         self._command_ready: Callable[[], bool] | None = None
         self._last_command_applied: dict[str, Any] | None = None
+        self._prepared_tick: tuple[float, float] | None = None
+        self._deferred_clock = False
 
     def set_command_handlers(
         self,
@@ -201,6 +203,8 @@ class AsyncEpisodeRuntime:
         recording_directory: str | None = None,
     ) -> EpisodeInfo:
         self.state = EpisodeState.RESETTING
+        self._prepared_tick = None
+        self._deferred_clock = False
         self.seed = seed
         self.recording_directory = recording_directory
         self.episode_id = episode_id or f"episode-{next(self._episode_counter):06d}"
@@ -233,23 +237,61 @@ class AsyncEpisodeRuntime:
         return self.info()
 
     def tick(self, dt: float | None = None) -> list[StreamPacket]:
+        phase = self.prepare_tick(dt)
+        if phase is None:
+            return []
+        sim_ts, dt = phase
+        if self._physics_handler is not None:
+            self._physics_handler(sim_ts, dt)
+        return self.complete_tick()
+
+    def prepare_tick(self, dt: float | None = None, *, defer_clock: bool = False) -> tuple[float, float] | None:
+        """Admit commands at the next boundary, without stepping any physics.
+
+        The owner must call complete_tick only after its scene was fetched. A
+        prepared tick cannot be interleaved with another tick or a handoff.
+        """
         self._require_episode()
+        if self._prepared_tick is not None:
+            raise RuntimeError("previous physics tick has not completed")
         if self.state == EpisodeState.READY:
             self.start()
         if self.state not in (EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
-            return []
+            return None
         if dt is None:
             dt = self.physics_dt
-        self.clock.advance(dt)
-        sim_ts = self.clock.now()
-        self.metrics_recorder.tick()
-
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("tick dt must be finite and positive")
+        self._deferred_clock = defer_clock
+        if defer_clock:
+            if not isinstance(self.clock, DeterministicClock):
+                raise ValueError("deferred physical clock requires a step-driven clock")
+            sim_ts = self.clock.now() + dt
+        else:
+            self.clock.advance(dt)
+            sim_ts = self.clock.now()
+            self.metrics_recorder.tick()
+        self._prepared_tick = (sim_ts, dt)
         if self.state == EpisodeState.RUNNING:
             self._apply_due_command(sim_ts)
+        return self._prepared_tick
 
-        if self._physics_handler is not None:
-            self._physics_handler(sim_ts, dt)
+    def confirm_physics_tick(self) -> None:
+        """Commit local time after a successful scene fetch, before feedback."""
+        if self._prepared_tick is None:
+            raise RuntimeError("no prepared physics tick")
+        if self._deferred_clock:
+            self.clock.advance(self._prepared_tick[1])
+            self.metrics_recorder.tick()
+            self._deferred_clock = False
 
+    def complete_tick(self) -> list[StreamPacket]:
+        """Publish physical completion and sample this env's independent streams."""
+        if self._prepared_tick is None:
+            raise RuntimeError("no prepared physics tick")
+        self.confirm_physics_tick()
+        sim_ts, _ = self._prepared_tick
+        self._prepared_tick = None
         if self._chunk_mode and self._command_ready():
             self.action_chunks.complete_action(sim_ts)
         packets = []

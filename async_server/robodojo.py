@@ -51,12 +51,15 @@ def build_robodojo_config(
     num_envs: int = 1,
     device_id: int = 0,
     eval_seed: int = 0,
+    topology: str = "single",
 ) -> Any:
     """按 RoboDojo 原始 eval 入口的顺序组装环境配置。"""
     task_name = _name(task_name, "task_name")
     env_cfg_type = _name(env_cfg_type, "env_cfg_type")
     num_envs = _positive_int(num_envs, "num_envs")
-    if num_envs != 1:
+    if topology not in {"single", "multi_physics_scene"}:
+        raise ValueError("unsupported simulator topology")
+    if num_envs != 1 and topology == "single":
         raise ValueError("AsyncSim supports only one environment per simulator")
     device_id = _non_negative_int(device_id, "device_id")
     eval_seed = _non_negative_int(eval_seed, "eval_seed")
@@ -105,10 +108,13 @@ def build_robodojo_config(
         force_add=True,
     )
     env_cfg.sim.seed = [0 for _ in range(num_envs)]
+    if topology == "multi_physics_scene":
+        env_cfg.sim.device = "cpu"
+        env_cfg.sim.use_fabric = False
     return env_cfg
 
 
-def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
+def create_async_robodojo_env(config: Any, app: Any, *, environment_mixin=None, **kwargs: Any) -> Any:
     """构造复用 RoboDojo task/reward/scene、但不连接策略 server 的环境。"""
     from env.global_configs import BENCHMARK
     from env.observation_manager.obs_manager import ObsManager
@@ -123,7 +129,9 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
     task_name, task_class = task_registry.load_task_class(task_name)
     config.eval_cfg["task_name"] = task_name
 
-    class AsyncRoboDojoEnv(task_class):
+    bases = (task_class,) if environment_mixin is None else (environment_mixin, task_class)
+
+    class AsyncRoboDojoEnv(*bases):
         def __init__(self, env_config: Any, simulation_app: Any, **env_kwargs: Any):
             super().__init__(env_config, simulation_app, **env_kwargs)
             self.eval_cfg = env_config.eval_cfg

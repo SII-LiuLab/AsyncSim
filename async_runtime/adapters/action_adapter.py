@@ -69,7 +69,12 @@ class ActionAdapter:
 
     def advance(self, sim_ts: float, dt: float) -> None:
         """Apply the current target and always advance physics once."""
-        del sim_ts
+        self.prepare_physics(sim_ts, dt)
+        self.env.sim_step(render=False)
+        self.complete_physics(sim_ts, dt)
+
+    def prepare_physics(self, sim_ts: float, dt: float) -> None:
+        """Write controls only; scheduled owners perform simulate/fetch separately."""
         if self._canonical_target is not None:
             control = deepcopy(self._canonical_target)
             support_actions = getattr(self.env, "support_arm_action", None)
@@ -87,7 +92,9 @@ class ActionAdapter:
             meta_controls: list[Any] = [[] for _ in range(self.num_envs)]
             meta_controls[self.env_idx] = meta_control
             self.robot_manager.control_robot(meta_control_list=meta_controls)
-        self.env.sim_step(render=False)
+
+    def complete_physics(self, sim_ts: float, dt: float) -> None:
+        """Acknowledge controls only after this environment's successful fetch."""
         if self._canonical_target is not None and self._canonical_fresh:
             self._canonical_fresh = False
             if self.on_action_complete is not None:
