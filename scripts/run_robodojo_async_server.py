@@ -132,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.device_id < 0:
         raise ValueError("--device-id must be non-negative")
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device_id)
+    from qz_startup import isolate_kit
+    isolate_kit(args)
     add_zero_delay_kit_args(args)
     app_launcher = AppLauncher(args)
     simulation_app = app_launcher.app

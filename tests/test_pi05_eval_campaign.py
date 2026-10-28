@@ -18,20 +18,28 @@ spec.loader.exec_module(campaign)
 class CampaignTopologyTests(unittest.TestCase):
     def test_failed_jax_device_is_recorded_and_rejected_before_policy_loading(self):
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(campaign.subprocess, 'run', return_value=SimpleNamespace(
-                    returncode=-6, stdout='', stderr='CUDA_ERROR_ILLEGAL_ADDRESS')):
+            with patch.object(campaign, 'run_logged_probe', return_value=dict(
+                    returncode=-6, timed_out=False, stdout='CUDA_ERROR_ILLEGAL_ADDRESS')):
                 with self.assertRaisesRegex(RuntimeError, 'GPU3'):
                     campaign.probe_jax_devices([3], Path(directory), {})
             self.assertEqual(campaign.json.loads((Path(directory) / 'gpu3.json').read_text())['returncode'], -6)
 
     def test_jax_gate_deduplicates_shared_model_devices(self):
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(campaign.subprocess, 'run', return_value=SimpleNamespace(
-                    returncode=0, stdout='{"passed": true}\n', stderr='')) as run:
+            with patch.object(campaign, 'run_logged_probe', return_value=dict(
+                    returncode=0, timed_out=False, stdout='{"passed": true}\n')) as run:
                 with contextlib.redirect_stdout(io.StringIO()):
                     campaign.probe_jax_devices([2, 1, 1], Path(directory), {})
             self.assertEqual(run.call_count, 2)
             self.assertEqual(run.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '2')
+
+    def test_timeout_preserves_phase_log_and_rejects_even_a_pass_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(campaign, 'run_logged_probe', return_value=dict(
+                    returncode=-15, timed_out=True, stdout='{"phase":"import_jax"}\n{"passed":true}\n')):
+                with self.assertRaises(RuntimeError):
+                    campaign.probe_jax_devices([0], Path(directory), {})
+            self.assertTrue(campaign.json.loads((Path(directory) / 'gpu0.json').read_text())['timed_out'])
 
     def arguments(self, mode, gpus, envs, policies):
         return ['campaign', '--mode', mode, '--gpus', str(gpus), '--num-envs', str(envs),

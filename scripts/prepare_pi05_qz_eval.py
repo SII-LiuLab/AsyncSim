@@ -109,6 +109,7 @@ def package(output: Path, *, remote_metadata: bool = False, checkpoint_manifest:
     ]
     explicit = [
         "scripts/eval_layout_progress.py",
+        "scripts/qz_startup.py",
         "scripts/run_async_benchmark.py",
         "scripts/run_robodojo_async_server.py",
         "scripts/run_pi05_async_eval.py",

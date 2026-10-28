@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from run_pi05_async_eval import Evaluation, digest, stop, write_json
 from eval_layout_progress import campaign_outcome
+from qz_startup import isolate_startup, run_logged_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = Path('/inspire/hdd3/project/agent-driven-world-model/ky26325')
@@ -25,22 +26,33 @@ RUNTIME = BASE / 'official_eval_20261010/xr1/deployment/envs/runtime/bin/python'
 
 def probe_jax_devices(devices: list[int], output: Path, env: dict) -> None:
     """A Torch allocation does not exercise the JAX kernel path used by Pi05."""
-    code = '''import json,jax,jax.numpy as jnp,numpy as np
+    code = '''import json,time,faulthandler
+faulthandler.enable()
+faulthandler.dump_traceback_later(120,repeat=True)
+def phase(name):print(json.dumps({'phase':name,'at':time.time()}),flush=True)
+phase('import_jax')
+import jax,jax.numpy as jnp,numpy as np
+phase('discover_devices')
+devices=jax.devices()
+assert devices and all(d.platform=='gpu' for d in devices),devices
+phase('compile_and_execute')
 x=np.arange(1024*1024,dtype=np.float32).reshape(1024,1024)/1e6
 y=np.asarray(jax.jit(lambda a:a@a)(jnp.asarray(x)))
+phase('numerical_check')
 assert np.isfinite(y).all() and np.allclose(y,x@x,rtol=1e-3,atol=0.05)
-print(json.dumps({'passed':True,'devices':[str(d) for d in jax.devices()]}),flush=True)
+print(json.dumps({'passed':True,'devices':[str(d) for d in devices]}),flush=True)
 '''
     output.mkdir(parents=True, exist_ok=True)
     for gpu in sorted(set(devices)):
-        device_env = dict(env, CUDA_VISIBLE_DEVICES=str(gpu),
-            JAX_COMPILATION_CACHE_DIR=str(output / f'cache-gpu{gpu}'))
-        result = subprocess.run([str(MODEL), '-u', '-c', code], env=device_env,
-            cwd=ROOT, capture_output=True, text=True, timeout=120)
-        record = {'gpu': gpu, 'returncode': result.returncode,
-            'stdout': result.stdout, 'stderr': result.stderr}
+        device_env = dict(env, CUDA_VISIBLE_DEVICES=str(gpu))
+        record = {'gpu': gpu, **run_logged_probe([str(MODEL), '-u', '-c', code],
+            env=device_env, cwd=ROOT, log=output / f'gpu{gpu}.log', timeout=900)}
         write_json(output / f'gpu{gpu}.json', record)
-        if result.returncode != 0 or not json.loads(result.stdout.splitlines()[-1]).get('passed'):
+        try:
+            passed = json.loads(record['stdout'].splitlines()[-1]).get('passed') is True
+        except (ValueError, IndexError, AttributeError):
+            passed = False
+        if record['timed_out'] or record['returncode'] != 0 or not passed:
             raise RuntimeError(f'JAX device execution failed on GPU{gpu}; see {output}')
         print(json.dumps({'event': 'node_jax_passed', 'gpu': gpu}), flush=True)
 
@@ -86,6 +98,7 @@ def main() -> int:
         JAX_COMPILATION_CACHE_DIR=str(args.output / 'jax-cache'), JAX_PLATFORMS='cuda',
         OMNI_KIT_ACCEPT_EULA='YES', NVIDIA_DRIVER_CAPABILITIES='compute,utility,graphics,display',
         NO_PROXY='localhost,127.0.0.1,::1', no_proxy='localhost,127.0.0.1,::1')
+    env = isolate_startup(env)
     os.environ.clear()
     os.environ.update(env)
     shutdown = threading.Event()
@@ -150,6 +163,7 @@ def main() -> int:
                 sim_python=SIM, model_python=MODEL, runner_python=RUNTIME,
                 sim_port=20765, policy_port=20766, episodes=100)
             evaluation = Evaluation(arguments)
+            evaluation.env['JAX_COMPILATION_CACHE_DIR'] = env['JAX_COMPILATION_CACHE_DIR']
             summaries = [evaluation.evaluate(task) for task in evaluation.plan['tasks']]
             write_json(args.output / 'async-summary.json', summaries)
             code = int(any(not s['passed'] for s in summaries))

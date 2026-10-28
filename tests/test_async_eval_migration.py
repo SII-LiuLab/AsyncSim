@@ -102,6 +102,30 @@ class TransportMigrationTests(unittest.TestCase):
                     migration.migrate(args)
                 self.assertFalse((args.destination / 'results/task/trial000/completed.json').exists())
 
+    def test_startup_scope_is_explicit_and_does_not_allow_transport_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args, evaluation, old, new, marker = self.fixture(directory)
+            with patch.object(migration, 'ROOT', new), self.assertRaises(ValueError):
+                migration.compatible_predecessor(evaluation, old, startup_only=True)
+            (new / 'async_client/client.py').write_bytes((old / 'async_client/client.py').read_bytes())
+            manifest = new / 'deployment/source-manifest.json'
+            value = json.loads(manifest.read_text())
+            next(r for r in value['files'] if r['path'] == 'async_client/client.py')['sha256'] = digest(new / 'async_client/client.py')
+            startup = new / 'scripts/qz_startup.py'
+            startup.parent.mkdir()
+            startup.write_text('startup-only')
+            value['files'].append({'path': 'scripts/qz_startup.py', 'sha256': digest(startup)})
+            write_json(manifest, value)
+            evaluation.binding['source_manifest_sha256'] = digest(manifest)
+            args.compatible_predecessor_root = None
+            args.startup_predecessor_root = old
+            with patch.object(migration, 'ROOT', new), patch.object(migration, 'Evaluation', return_value=evaluation):
+                report = migration.migrate(args)
+            self.assertEqual(report['imported']['completed'], 1)
+            certificate = json.loads((args.destination / 'startup-compatibility.json').read_text())
+            self.assertEqual(certificate['kind'], 'explicit_startup_only_rebind')
+            self.assertEqual(certificate['changed_files'], ['scripts/qz_startup.py'])
+
 
 if __name__ == '__main__':
     unittest.main()

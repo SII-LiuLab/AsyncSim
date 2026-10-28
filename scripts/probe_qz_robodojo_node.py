@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import time
+from qz_startup import isolate_kit, run_logged_probe
 
 BASE = Path("/inspire/hdd3/project/agent-driven-world-model/ky26325")
 VALIDATED_DRIVERS = {"570.124.06", "570.195.03"}
@@ -90,6 +91,7 @@ def camera_probe(output: Path) -> None:
             "--/renderer/multiGpu/enabled=false --/renderer/multiGpu/autoEnable=false",
         ]
     )
+    isolate_kit(args)
     add_zero_delay_kit_args(args)
     app = AppLauncher(args).app
     try:
@@ -179,8 +181,7 @@ def gate(args: argparse.Namespace) -> None:
             if mode == "camera":
                 env["CUDA_VISIBLE_DEVICES"] = "0"
             log = output / f"{mode}.log"
-            with log.open("w") as handle:
-                result = subprocess.run(
+            result = run_logged_probe(
                     [
                         str(args.sim_python),
                         str(Path(__file__).resolve()),
@@ -192,11 +193,13 @@ def gate(args: argparse.Namespace) -> None:
                         str(output),
                     ],
                     env=env,
-                    stdout=handle,
-                    stderr=subprocess.STDOUT,
-                    timeout=600,
+                    cwd=Path(__file__).resolve().parents[1], log=log,
+                    timeout=1800 if mode == "camera" else 300,
                 )
-            report[mode] = require_probe(result.returncode, log.read_text(errors="replace"), marker)
+            report[mode + '_startup'] = {k: v for k, v in result.items() if k != 'stdout'}
+            if result['timed_out']:
+                raise RuntimeError(f'{mode} probe cold-start timeout; see {log}')
+            report[mode] = require_probe(result['returncode'], result['stdout'], marker)
         report["passed"] = True
     except Exception as error:
         report["error"] = repr(error)

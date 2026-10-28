@@ -17,10 +17,15 @@ TRANSPORT_ONLY_CHANGES = frozenset({
     'manimux/manimux/embodiments/asyncsim/client.py',
     'scripts/run_robodojo_async_server.py', 'scripts/migrate_async_eval_results.py',
 })
+STARTUP_ONLY_CHANGES = frozenset({
+    'scripts/run_pi05_eval_campaign.py', 'scripts/probe_qz_robodojo_node.py',
+    'scripts/run_robodojo_async_server.py', 'scripts/qz_startup.py',
+    'scripts/migrate_async_eval_results.py',
+})
 
 
-def compatible_predecessor(evaluation, root: Path):
-    """Validate both frozen snapshots before accepting a transport-only rebind."""
+def compatible_predecessor(evaluation, root: Path, *, startup_only=False):
+    """Validate both frozen snapshots before an explicitly scoped rebind."""
     def snapshot(directory):
         manifest = directory / 'deployment/source-manifest.json'
         files = {}
@@ -36,8 +41,9 @@ def compatible_predecessor(evaluation, root: Path):
     old_manifest, old = snapshot(root)
     new_manifest, new = snapshot(ROOT)
     changed = {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
-    if not changed <= TRANSPORT_ONLY_CHANGES or old.keys() - new.keys():
-        raise ValueError('Compatibility migration permits transport-only changes')
+    allowed = STARTUP_ONLY_CHANGES if startup_only else TRANSPORT_ONLY_CHANGES
+    if not changed <= allowed or old.keys() - new.keys():
+        raise ValueError('Compatibility migration permits only ' + ('startup' if startup_only else 'transport') + '-only changes')
     if digest(new_manifest) != evaluation.binding['source_manifest_sha256']:
         raise ValueError('Destination source binding mismatch')
     if digest(root / 'deployment/checkpoint-manifest.json') != digest(ROOT / 'deployment/checkpoint-manifest.json'):
@@ -55,7 +61,8 @@ def compatible_predecessor(evaluation, root: Path):
     previous = copy.copy(evaluation)
     previous.binding = {**evaluation.binding, 'source_manifest_sha256': digest(old_manifest)}
     certificate = {
-        'kind': 'explicit_transport_only_rebind', 'predecessor_root': str(root),
+        'kind': 'explicit_startup_only_rebind' if startup_only else 'explicit_transport_only_rebind',
+        'predecessor_root': str(root),
         'old_source_manifest_sha256': digest(old_manifest),
         'new_source_manifest_sha256': digest(new_manifest), 'changed_files': sorted(changed),
         'checkpoint_manifest_sha256': digest(ROOT / 'deployment/checkpoint-manifest.json'),
@@ -80,11 +87,18 @@ def migrate(args) -> dict:
     previous = evaluation
     certificate = None
     predecessor_root = getattr(args, 'compatible_predecessor_root', None)
+    startup_root = getattr(args, 'startup_predecessor_root', None)
+    if startup_root is not None:
+        if predecessor_root is not None:
+            raise ValueError('Choose exactly one compatibility scope')
+        predecessor_root = startup_root
+    certificate_name = 'startup-compatibility.json' if startup_root is not None else 'transport-compatibility.json'
+    certificate_key = 'startup_compatibility' if startup_root is not None else 'transport_compatibility'
     if predecessor_root is not None:
         if args.model != 'pi05':
-            raise ValueError('Transport-only compatibility is restricted to this Pi05 recovery')
-        previous, certificate = compatible_predecessor(evaluation, predecessor_root)
-        write_json(args.destination / 'transport-compatibility.json', certificate)
+            raise ValueError('Compatibility rebind is restricted to this Pi05 recovery')
+        previous, certificate = compatible_predecessor(evaluation, predecessor_root, startup_only=startup_root is not None)
+        write_json(args.destination / certificate_name, certificate)
     imported = {'completed': 0, 'skipped': 0}
     for task in evaluation.plan['tasks']:
         old = args.source / 'results' / task['name']
@@ -106,8 +120,8 @@ def migrate(args) -> dict:
                 write_json(target, {**row, 'binding': evaluation.binding, 'migrated_from': {
                     'job_id': args.predecessor_job_id, 'marker': str(marker),
                     'marker_sha256': digest(marker), 'videos_referenced_in_place': True,
-                    **({'transport_compatibility': str(args.destination / 'transport-compatibility.json'),
-                        'transport_compatibility_sha256': digest(args.destination / 'transport-compatibility.json')}
+                    **({certificate_key: str(args.destination / certificate_name),
+                        certificate_key + '_sha256': digest(args.destination / certificate_name)}
                        if certificate else {})}})
                 if validate(output, episode) is None:
                     raise ValueError('Migrated marker failed validation')
@@ -132,6 +146,8 @@ def main():
     parser.add_argument('--predecessor-job-id', required=True)
     parser.add_argument('--compatible-predecessor-root', type=Path,
         help='Explicit verified predecessor snapshot for a transport-only Pi05 recovery')
+    parser.add_argument('--startup-predecessor-root', type=Path,
+        help='Explicit verified predecessor snapshot for a startup-only Pi05 recovery')
     print(json.dumps(migrate(parser.parse_args())), flush=True)
 
 
