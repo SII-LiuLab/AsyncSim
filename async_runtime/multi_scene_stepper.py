@@ -61,6 +61,7 @@ class MultiSceneStepper:
             if self.realtime and context.next_wall_tick is not None and now + 1e-12 < context.next_wall_tick:
                 continue
             dt = context.runtime.physics_dt
+            scheduled_wall = now if context.next_wall_tick is None else context.next_wall_tick
             try:
                 phase = context.runtime.prepare_tick(dt, defer_clock=True)
                 if phase is None:
@@ -83,7 +84,9 @@ class MultiSceneStepper:
             except Exception as exc:
                 context.error = f"{type(exc).__name__}: {exc}"
                 gate.stop(context.error, failed=True)
-            context.next_wall_tick = self.wall_clock() + dt / self.speed_factor
+            after_step = self.wall_clock()
+            next_due = scheduled_wall + dt / self.speed_factor
+            context.next_wall_tick = next_due if next_due >= after_step else after_step + dt / self.speed_factor
         return packets
 
     def sleep_duration(self, maximum: float = 0.001) -> float:

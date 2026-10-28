@@ -88,6 +88,18 @@ class SceneStepperTests(unittest.TestCase):
         self.assertEqual([c.physics_step_id for c in ctx], [0, 2])
         self.assertEqual(ctx[0].sim_ts, 0.0)
 
+    def test_realtime_period_includes_physics_work(self):
+        wall = [100.0]
+        ctx, owner, _ = self.stepper(realtime=True, wall_clock=lambda: wall[0])
+
+        def simulate(*args):
+            wall[0] += 0.001
+
+        owner.physics.step = simulate
+        owner.tick()
+        self.assertAlmostEqual(ctx[0].next_wall_tick, 100.004)
+        self.assertAlmostEqual(ctx[1].next_wall_tick, 100.005)
+
     def test_phases_match_legacy_tick(self):
         logs = [[], []]
         runtimes = [AsyncEpisodeRuntime(), AsyncEpisodeRuntime()]
