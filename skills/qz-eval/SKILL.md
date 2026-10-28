@@ -7,7 +7,7 @@ description: Prepare and launch RoboDojo native synchronous or AsyncSim/ManiMux 
 
 Run the requested evaluation without confusing inference scheduling with
 simulation synchronization. Prove attributable completed episodes, not merely
-a running container. Source behavior below was inspected on 2026-10-19;
+a running container. Source behavior below was inspected on 2026-10-28;
 recheck the selected launcher before use.
 
 ## Scope and References
@@ -67,9 +67,11 @@ paths just to fit a convenient existing script.
    plan and its repeated layouts are not defaults for every new campaign.
 4. **Select launcher and GPU mapping.** Use native execution for native sync,
    ManiMux for async. Explicitly map simulator, model processes, ports and
-   allocated GPUs. Async vectorization is one Isaac instance + N slots + N
-   independent model services, not N Isaac processes or a shared-weight server.
-   Independent QZ jobs are another sharding strategy, not the same topology.
+   allocated GPUs. Async evaluation uses one Isaac instance, one environment
+   and one policy service per process group. The previous vectorized N-service
+   design is removed. Native synchronous batching remains supported. Use
+   independent jobs for authorized task sharding; do not revive retired vector
+   launchers or implement the proposed scheduler/batching design implicitly.
 5. **Run CPU preflight.** Hide GPUs for remote config/import checks with the
    intended interpreters; do not import Kit as a generic CPU dependency test.
    Validate official task budgets, joint/EE contracts, server/runner profile

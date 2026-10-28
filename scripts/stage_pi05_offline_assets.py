@@ -48,10 +48,10 @@ def main() -> None:
     subprocess.run([model, str(deployment / "verify_assets.py"), "--publish"], cwd=root,
                    env=env, timeout=600, check=True)
     subprocess.run([
-        runtime, "scripts/run_pi05_parallel_eval.py", "--plan", "deployment/eval-plan.json",
+        runtime, "scripts/run_pi05_async_eval.py", "--plan", "deployment/eval-plan.json",
         "--checkpoint-base", str(root / "model-assets/Pi_05"), "--model-python", model,
         "--sim-python", assets["interpreters"]["sim"]["path"], "--runner-python", runtime,
-        "--output", str(deployment / "cpu-config-check"), "--num-envs", "8", "--episodes", "100", "--check",
+        "--output", str(deployment / "cpu-config-check"), "--num-envs", "1", "--episodes", "100", "--check",
     ], cwd=root, env=env, timeout=180, check=True)
     receipt = {"phase": "cpu_assets_and_all54configs_verified", "formal_episodes": 0,
                "assets_ready": json.loads((deployment / "assets-ready.json").read_text())}

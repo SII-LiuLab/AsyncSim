@@ -41,6 +41,20 @@ def wait_until(predicate, timeout_s: float = 1.0) -> None:
 
 
 class MsgpackCodecTests(unittest.TestCase):
+    def test_retired_environment_routing_is_rejected_before_reset(self) -> None:
+        simulator = SimulatorLoop(make_runtime())
+        simulator.call = lambda operation, **payload: simulator._dispatch(operation, payload)
+        server = AsyncSimServer(simulator)
+        session = server.open_session()
+        for index in (1, -1, True):
+            with self.subTest(env_index=index):
+                response = server.handle(session.session_id, Request(str(index), "reset", {"env_index": index}))
+                self.assertFalse(response.ok)
+                self.assertEqual(response.error["code"], "invalid_request")
+        self.assertIsNone(simulator.runtime.episode_id)
+        response = server.handle(session.session_id, Request("single-reset", "reset", {"seed": 0}))
+        self.assertTrue(response.ok)
+
     def test_numpy_array_round_trip_preserves_shape_and_dtype(self) -> None:
         from async_server.transport import MsgpackCodec
 

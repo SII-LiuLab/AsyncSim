@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package and deploy a private, pinned Pi05 parallel evaluation to the owned QZ project."""
+"""Package and deploy a pinned single-environment Pi05 evaluation to the owned QZ project."""
 
 from __future__ import annotations
 
@@ -23,11 +23,11 @@ BASE = "/inspire/hdd3/project/agent-driven-world-model/ky26325"
 PROJECT = "project-7e1061b9-ba1f-4cea-a850-9e0ec009aff9"
 WORKSPACE = "ws-6040202d-b785-4b37-98b0-c68d65dd52ce"
 GROUP = "lcg-cd05d6f9-913c-4665-a11f-1c01a97eb954"
-SPEC = "7058190a-3d78-4963-af53-4ffa1ae5c0c9"
+SPEC = "951e852d-7227-49b8-8611-8ff0863c5f2e"
 PREP_SPEC = "951e852d-7227-49b8-8611-8ff0863c5f2e"
 IMAGE = "docker.sii.shaipower.online/inspire-studio/pytorch25.06-py3-robodojo-eval:v2-20261010"
 REVISION = "43dacb13d3051a9ccd421f4e7e08e4e3eb29dfab"
-REMOTE_NAME = "pi05_rtc_parallel_20261014_v3"
+REMOTE_NAME = "pi05_async_single_env_20261028"
 CPU_NOTEBOOK = "ac249e85-192a-4145-be2e-fe95359a49e4"
 PREDECESSOR = "job-20d7fcd4-8d2a-44c3-8ea3-9d3e1690927d"
 PREPARATION_PREDECESSORS = [
@@ -108,9 +108,10 @@ def package(output: Path, *, remote_metadata: bool = False, checkpoint_manifest:
         "RoboDojo/utils",
     ]
     explicit = [
+        "scripts/eval_layout_progress.py",
         "scripts/run_async_benchmark.py",
         "scripts/run_robodojo_async_server.py",
-        "scripts/run_pi05_parallel_eval.py",
+        "scripts/run_pi05_async_eval.py",
         "scripts/probe_qz_robodojo_node.py",
         "manimux/pyproject.toml",
         "manimux/README.md",
@@ -317,7 +318,7 @@ if [[ ! -f deployment/model-environment.ready ]]; then
 fi
 "$MODEL" deployment/download_checkpoint.py
 uv pip freeze --python "$MODEL" > deployment/model-packages.txt
-exec {RUNTIME} -u scripts/run_pi05_parallel_eval.py --plan deployment/eval-plan.json \\
+exec {RUNTIME} -u scripts/run_pi05_async_eval.py --plan deployment/eval-plan.json \\
     --checkpoint-base "$ROOT/model-assets/Pi_05" --model-python "$MODEL" \\
     --sim-python {SIM} --runner-python {RUNTIME} \\
     --output "$ROOT/deployment/preparation" --num-envs 1 --episodes 100 --prepare-only
@@ -328,7 +329,7 @@ exec {RUNTIME} -u scripts/run_pi05_parallel_eval.py --plan deployment/eval-plan.
 test -f deployment/model-environment.ready
 test -f deployment/checkpoint.ready
 "$MODEL" deployment/download_checkpoint.py --verify-only
-exec {RUNTIME} -u scripts/run_pi05_parallel_eval.py --plan deployment/eval-plan.json \\
+exec {RUNTIME} -u scripts/run_pi05_async_eval.py --plan deployment/eval-plan.json \\
     --checkpoint-base "$ROOT/model-assets/Pi_05" --model-python "$MODEL" \\
     --sim-python {SIM} --runner-python {RUNTIME} \\
     --output "$ROOT/deployment/preparation" --num-envs 1 --episodes 100 --prepare-only
@@ -341,10 +342,10 @@ test -f deployment/preparation-ready.json
 test -f deployment/checkpoint.ready
 "$MODEL" deployment/download_checkpoint.py --verify-only
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-exec {RUNTIME} -u scripts/run_pi05_parallel_eval.py --plan deployment/eval-plan.json \\
+exec {RUNTIME} -u scripts/run_pi05_async_eval.py --plan deployment/eval-plan.json \\
     --checkpoint-base "$ROOT/model-assets/Pi_05" --model-python "$MODEL" \\
     --sim-python {SIM} --runner-python {RUNTIME} \\
-    --output "$ROOT/async_eval_result/pi05_rtc_alltasks_100" --num-envs 8 --episodes 100 --calibrate
+    --output "$ROOT/async_eval_result/pi05_rtc_alltasks_100" --num-envs 1 --episodes 100
 """
     )
     downloader = '''"""Download in preparation; evaluation may only verify existing inference files."""
@@ -405,7 +406,7 @@ print('OFFICIAL_PI05_CHECKPOINT_VERIFIED', manifest['revision'], flush=True)
         "logic_compute_group_id": GROUP,
         "workspace_id": WORKSPACE,
         "project_id": PROJECT,
-        "name": "pi05-rtc-oneisaac-8envs-8policies-all54tasks-100-" + REMOTE_NAME.removeprefix("pi05_rtc_parallel_"),
+        "name": "pi05-rtc-single-env-all54tasks-100-" + REMOTE_NAME,
         "framework": "pytorch",
         "command": command,
         "task_priority": 10,
@@ -418,21 +419,21 @@ print('OFFICIAL_PI05_CHECKPOINT_VERIFIED', manifest['revision'], flush=True)
         ],
         "envs": [{"name": "NVIDIA_DRIVER_CAPABILITIES", "value": "compute,utility,graphics,display"}],
         "runtime_attributes": [{"key": "compute-stack", "values": ["cuda12.8"]}],
-        "description": "One 8x4090-48GB node; one Isaac instance, up to 8 envs, 8 independent Pi05 RTC services. "
+        "description": "One GPU; one Isaac instance, one environment, one Pi05 RTC service. "
         "All 54 tasks x100 frozen trials; original reward/limits; zero injected delay, 25Hz. "
-        "Separate matched-layout serial/parallel calibration; real inference gate, resumable, 72h limit.",
+        "Real inference gate, resumable, 72h limit.",
     }
     dump(output / "job.json", spec)
     preparation = {
         **spec,
-        "name": "pi05-rtc-official-prepare-realforward-" + REMOTE_NAME.removeprefix("pi05_rtc_parallel_"),
+        "name": "pi05-rtc-official-prepare-realforward-" + REMOTE_NAME,
         "command": "bash -lc " + shlex.quote("exec bash " + shlex.quote(root + "/deployment/prepare.sh")),
         "max_running_time_ms": "21600000",
         "framework_config": [
             {"image_type": "SOURCE_PRIVATE", "image": IMAGE, "instance_count": 1, "shm_gi": 16, "spec_id": PREP_SPEC}
         ],
         "description": "One-time official Pi05 environment/checkpoint preparation; real CUDA + Kit RGB gate, "
-        "real default/RTC forwards on one GPU; no formal episodes. Reused by the 8-GPU evaluation.",
+        "real default/RTC forwards on one GPU; no formal episodes. Reused by single-environment evaluation.",
     }
     dump(output / "prepare.job.json", preparation)
 
@@ -448,7 +449,7 @@ def main() -> None:
     parser.add_argument("--model-python", type=Path)
     parser.add_argument("--phase", choices=("prepare", "eval"), default="eval")
     parser.add_argument(
-        "--output", type=Path, default=ROOT / "async_eval_result/pi05_parallel_qz_20261014_v3/deployment"
+        "--output", type=Path, default=ROOT / "async_eval_result/pi05_async_single_env_20261028/deployment"
     )
     args = parser.parse_args()
     if args.remote_name in {".", ".."} or Path(args.remote_name).name != args.remote_name:
@@ -467,7 +468,7 @@ def main() -> None:
         receipt_name = "prepare.created.json" if args.phase == "prepare" else "job.created.json"
         receipt = json.loads((args.output / receipt_name).read_text())
         current = recovery_tools.summary(recovery_tools.call("GetJob", {"job_id": receipt["job_id"]}))
-        if current["project_id"] != PROJECT or current["gpu_count"] != (1 if args.phase == "prepare" else 8):
+        if current["project_id"] != PROJECT or current["gpu_count"] != 1:
             raise RuntimeError("Unexpected evaluation project or GPU count")
         current["checked_at"] = datetime.now(UTC).isoformat()
         dump(args.output / ("prepare.latest.json" if args.phase == "prepare" else "job.latest.json"), current)
@@ -528,7 +529,7 @@ def main() -> None:
                     "result_root": BASE + "/" + REMOTE_NAME + "/async_eval_result/pi05_rtc_alltasks_100",
                     "source_manifest_sha256": sha(args.output / "source-manifest.json"),
                     "formal_episodes": 5400,
-                    "gpu_topology": "1 Isaac + up to 8 envs + 8 policy services",
+                    "gpu_topology": "1 Isaac + 1 environment + 1 policy service",
                 }
             )
             canonical[args.phase] = result

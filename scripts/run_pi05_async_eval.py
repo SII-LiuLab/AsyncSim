@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Supervise existing Pi05 services and AsyncSim CLI over an immutable task plan."""
+"""Supervise one Pi05 service and one AsyncSim environment over an immutable task plan."""
 
 from __future__ import annotations
 
 import argparse
 import ast
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -40,19 +39,12 @@ def event(name: str, **values: object) -> None:
     print(json.dumps({"event": name, "wall_time": time.time(), **values}), flush=True)
 
 
-def batches(episodes: list[dict], width: int) -> list[list[dict]]:
-    """Keep reset datasets homogeneous and duplicate layout IDs in separate batches."""
-    result: list[list[dict]] = []
-    for seed in sorted({episode["eval_seed"] for episode in episodes}):
-        current: list[dict] = []
-        for episode in sorted((e for e in episodes if e["eval_seed"] == seed), key=lambda e: e["trial"]):
-            if len(current) == width or episode["layout_id"] in {e["layout_id"] for e in current}:
-                result.append(current)
-                current = []
-            current.append(episode)
-        if current:
-            result.append(current)
-    return result
+def batches(episodes: list[dict], width: int = 1) -> list[list[dict]]:
+    """Schedule frozen layouts one at a time."""
+    if width != 1:
+        raise ValueError("Async evaluation supports only one environment")
+    return [[episode] for episode in sorted(episodes, key=lambda e: (e["eval_seed"], e["trial"]))]
+
 
 
 def select_episodes(task_plan: dict, limit: int, trial_ids: list[int] | None) -> list[dict]:
@@ -116,14 +108,17 @@ def port_open(port: int) -> bool:
 
 
 def gpu_placement(num_envs: int, policy_gpus: list[int] | None, gpu_count: int | None) -> tuple[int, tuple[int, ...]]:
-    """将环境数量与物理 GPU 数量解耦，保留原先一服务一卡的默认值。"""
-    devices = tuple(range(num_envs) if policy_gpus is None else policy_gpus)
-    if len(devices) != num_envs or any(type(index) is not int or index < 0 for index in devices):
-        raise ValueError("policy-gpus must contain one nonnegative GPU index per environment")
-    count = max(devices, default=0) + 1 if gpu_count is None else gpu_count
-    if type(count) is not int or not 1 <= count <= 8 or any(index >= count for index in devices):
-        raise ValueError("gpu-count must be 1..8 and include every policy GPU index")
+    """Place one simulator and one policy on one or two allocated GPUs."""
+    if type(num_envs) is not int or num_envs != 1:
+        raise ValueError("Async evaluation supports only one environment")
+    devices = (0,) if policy_gpus is None else tuple(policy_gpus)
+    if len(devices) != 1 or type(devices[0]) is not int or devices[0] not in (0, 1):
+        raise ValueError("policy-gpus must select one allocated GPU")
+    count = devices[0] + 1 if gpu_count is None else gpu_count
+    if type(count) is not int or count not in (1, 2) or {0, *devices} != set(range(count)):
+        raise ValueError("Use GPU0 for simulation and one colocated or dedicated policy GPU")
     return count, devices
+
 
 
 def require_cuda_backend(metadata: dict) -> None:
@@ -218,6 +213,8 @@ class Evaluation:
         raise TimeoutError(f"Service startup timeout: {log}")
 
     def configurations(self, task: str, output: Path) -> tuple[Path, list[Path]]:
+        if self.args.num_envs != 1:
+            raise ValueError("Async evaluation supports only one environment")
         template = ROOT / "manimux/manimux/configs/experiments/asyncsim/robodojo_pi05_insert_tubes_rtc.yaml"
         cfg = yaml.safe_load(template.read_text())
         if self.algorithm == "serial":
@@ -310,47 +307,24 @@ class Evaluation:
             client.close()
 
     def start_models(self, task: str, experiment: Path, stations: list[Path]) -> None:
+        if self.args.num_envs != 1 or len(stations) != 1:
+            raise ValueError("Async evaluation requires one environment and one policy service")
         if self.models:
             return
+        if port_open(self.args.policy_port):
+            raise RuntimeError("Policy port is occupied; no existing service stopped")
         stamp = time.time_ns()
-        logs = [self.output / task / "logs" / f"policy{index}-{stamp}.log" for index in range(self.args.num_envs)]
-        for index in range(self.args.num_envs):
-            port = self.args.policy_port + index
-            if port_open(port):
-                raise RuntimeError(f"Port {port} is occupied; no existing service stopped")
+        log = self.output / task / "logs" / f"policy0-{stamp}.log"
+        process = self.start([
+            str(self.args.model_python), "-m", "manimux.servers.asyncsim_pi05",
+            "--experiment", str(experiment), "--local", str(stations[0]),
+        ], log, gpu=self.policy_gpus[0])
+        self.models.append(process)
+        self.ready(process, self.args.policy_port, log)
+        metadata = self.warmup(0, task)
+        write_json(self.output / task / f"warmup-{stamp}.json", [metadata])
+        event("policy_warmup_complete", task=task, services=1, synthetic_warmup_only=True)
 
-        def start_group(indices: list[int]) -> list[dict]:
-            metadata = []
-            for index in indices:
-                process = self.start(
-                    [
-                        str(self.args.model_python),
-                        "-m",
-                        "manimux.servers.asyncsim_pi05",
-                        "--experiment",
-                        str(experiment),
-                        "--local",
-                        str(stations[index]),
-                    ],
-                    logs[index],
-                    gpu=self.policy_gpus[index],
-                )
-                self.models.append(process)
-                self.ready(process, self.args.policy_port + index, logs[index])
-                metadata.append(self.warmup(index, task))
-                event('model_ready', task=task, env_index=index, gpu=self.policy_gpus[index])
-            return metadata
-
-        # 同卡串行加载和编译，避免多个冷启动同时争抢临时显存；不同卡独立启动。
-        groups = [[index for index, device in enumerate(self.policy_gpus) if device == gpu]
-                  for gpu in sorted(set(self.policy_gpus))]
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            metadata = sorted((entry for group in pool.map(start_group, groups) for entry in group),
-                              key=lambda entry: entry["env_index"])
-        if len({entry["backend"]["server_instance_id"] for entry in metadata}) != self.args.num_envs:
-            raise RuntimeError("Model services are not independent")
-        write_json(self.output / task / f"warmup-{stamp}.json", metadata)
-        event("policy_warmup_complete", task=task, services=len(metadata), synthetic_warmup_only=True)
 
     def stop_sim(self) -> None:
         stop(self.sim)
@@ -366,6 +340,8 @@ class Evaluation:
         self.models.clear()
 
     def start_sim(self, task: str, seed: int, width: int, output: Path) -> None:
+        if width != 1:
+            raise ValueError("Async evaluation supports only one environment")
         if self.sim_key == (task, seed, width, output) and self.sim and self.sim.poll() is None:
             return
         self.stop_sim()
@@ -385,8 +361,6 @@ class Evaluation:
             str(seed),
             "--num-envs",
             str(width),
-            "--clutter-env-limit",
-            str(self.args.num_envs),
             "--device-id",
             "0",
             "--port",
@@ -548,6 +522,8 @@ class Evaluation:
         return records
 
     def run_batch(self, task: str, batch: list[dict], experiment: Path, stations: list[Path], output: Path) -> None:
+        if len(batch) != 1:
+            raise ValueError("Async evaluation supports only one environment")
         layout_root = ROOT / "RoboDojo/Assets/Eval_Layout/RoboDojo/arx_x5"
         for episode in batch:
             layout = layout_root / str(episode["eval_seed"]) / f"{task}_{episode['layout_id']}.json"
@@ -591,11 +567,7 @@ class Evaluation:
                     "--request-timeout",
                     "900",
                 ]
-                command += (
-                    ["--policy-url", self.policy_url(0)]
-                    if len(remaining) == 1
-                    else ["--policy-urls", *[self.policy_url(i) for i in range(len(remaining))]]
-                )
+                command += ["--policy-url", self.policy_url(0)]
                 write_json(attempt / "batch.json", {"episodes": remaining, "command": command, "retry": retry})
                 rollout_start = time.monotonic()
                 self.runner = self.start(command, attempt / "runner.log")
@@ -729,27 +701,7 @@ class Evaluation:
         finally:
             self.close()
 
-    def calibration(self) -> None:
-        path = self.output / "calibration" / "comparison.json"
-        if path.exists():
-            return
-        task = next(task for task in self.plan["tasks"] if task["name"] == "insert_tubes")
-        episodes = [e for e in task["episodes"] if e["eval_seed"] == 0][: self.args.num_envs]
-        reports = {}
-        for name, width in (("serial", 1), ("parallel", self.args.num_envs)):
-            reports[name] = self.evaluate(
-                task, width=width, episodes=episodes, output=self.output / "calibration" / name
-            )
-        if any(report["completed"] != report["target"] for report in reports.values()):
-            write_json(self.output / "calibration/pending.json", reports)
-            raise RuntimeError("Matched-layout calibration has pending trials")
-        reports["speedup_including_startup"] = reports["serial"]["wall_s"] / reports["parallel"]["wall_s"]
-        reports["rollout_throughput_speedup"] = (
-            reports["parallel"]["episodes_per_hour"] / reports["serial"]["episodes_per_hour"]
-        )
-        reports["excluded_from_formal_episodes"] = True
-        write_json(path, reports)
-        event("calibration_complete", **reports)
+
 
 
 def main() -> int:
@@ -760,7 +712,7 @@ def main() -> int:
     parser.add_argument("--sim-python", type=Path, required=True)
     parser.add_argument("--runner-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--num-envs", type=int, default=8)
+    parser.add_argument("--num-envs", type=int, choices=(1,), default=1)
     parser.add_argument("--algorithm", choices=("serial", "rtc"), default="rtc",
                         help="serial waits for the full action chunk; rtc retains legacy campaigns")
     parser.add_argument("--policy-gpus", type=int, nargs="+", help="one allocated GPU index per policy service")
@@ -770,12 +722,11 @@ def main() -> int:
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--sim-port", type=int, default=20765)
     parser.add_argument("--policy-port", type=int, default=20766)
-    parser.add_argument("--calibrate", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--prepare-only", action="store_true", help="warm up one real policy; no formal rollout")
     args = parser.parse_args()
-    if not 1 <= args.num_envs <= 8 or not 1 <= args.episodes <= 100:
-        parser.error("num-envs must be 1..8 and episodes 1..100")
+    if not 1 <= args.episodes <= 100:
+        parser.error("episodes must be 1..100")
     try:
         gpu_count, policy_gpus = gpu_placement(args.num_envs, args.policy_gpus, args.gpu_count)
     except ValueError as error:
@@ -859,13 +810,6 @@ def main() -> int:
         raise RuntimeError("Prepared model environment/checkpoint binding does not match evaluation")
     summaries, failures = [], []
     try:
-        if args.calibrate:
-            try:
-                evaluation.calibration()
-            except Exception as error:
-                failures.append({"task": "calibration", "error": repr(error)})
-                event("calibration_pending", error=repr(error))
-                raise RuntimeError("Calibration did not pass; formal evaluation was not started") from error
         for name in selected:
             try:
                 report = evaluation.evaluate(

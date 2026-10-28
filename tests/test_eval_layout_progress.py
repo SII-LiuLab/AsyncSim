@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import eval_layout_progress as progress
 import run_pi05_native_sync_eval as native
-import run_pi05_parallel_eval as parallel
+import run_pi05_async_eval as async_eval
 import migrate_native_eval_results as migration
 
 
@@ -116,10 +116,10 @@ class LayoutProgressTests(unittest.TestCase):
                 [r['episode'] for r in mapping], binding, layouts), [2])
             self.assertFalse((output / 'trial000/skipped.json').exists())
 
-    def test_async_unstable_peer_does_not_consume_retry_budget_or_drop_good_layout(self):
+    def test_async_unstable_layout_is_not_retried_and_next_layout_still_runs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            evaluation = object.__new__(parallel.Evaluation)
+            evaluation = object.__new__(async_eval.Evaluation)
             evaluation.args = SimpleNamespace(runner_python=Path('/runtime/python'), sim_port=20765, policy_port=20766)
             evaluation.profile = Path('/profile')
             evaluation.runner = None
@@ -128,15 +128,17 @@ class LayoutProgressTests(unittest.TestCase):
             runner.poll.return_value = 42
             runner.wait.return_value = 42
             runner.returncode = 42
-            with (patch.object(parallel, 'digest', return_value='hash'), patch.object(parallel, 'stop'),
+            with (patch.object(async_eval, 'digest', return_value='hash'), patch.object(async_eval, 'stop'),
                   patch.object(evaluation, 'start_models'), patch.object(evaluation, 'start_sim') as start_sim,
                   patch.object(evaluation, 'start', return_value=runner) as start,
                   patch.object(evaluation, 'stop_sim') as stop_sim, patch.object(evaluation, 'close') as close,
                   patch.object(evaluation, 'save_results', side_effect=[[], [{'episode': episodes[1]}]]),
                   patch.object(evaluation, 'save_skips', side_effect=[[0], []]),
                   contextlib.redirect_stdout(io.StringIO())):
-                evaluation.run_batch('insert_tubes', episodes, Path('/experiment'), [Path('/station')], root)
-            self.assertEqual([c.args[2] for c in start_sim.call_args_list], [2, 1])
+                for episode in episodes:
+                    evaluation.run_batch('insert_tubes', [episode], Path('/experiment'), [Path('/station')], root)
+            self.assertEqual([c.args[2] for c in start_sim.call_args_list], [1, 1])
+            self.assertEqual(start.call_count, 2)
             final_command = start.call_args.args[0]
             seed_index = final_command.index('--seeds')
             self.assertEqual(final_command[seed_index + 1], '1')

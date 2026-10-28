@@ -9,7 +9,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import migrate_async_eval_results as migration
-from run_pi05_parallel_eval import Evaluation
+from run_pi05_async_eval import Evaluation
 from eval_layout_progress import digest, write_json
 
 
@@ -30,7 +30,7 @@ class TransportMigrationTests(unittest.TestCase):
                 'name': 'task', 'episodes': [{'trial': 0, 'layout_sha256': 'pending'}]}]})
         checkpoint = old / 'model-assets/Pi_05'
         checkpoint.mkdir(parents=True)
-        args = SimpleNamespace(model='pi05', num_envs=8, gpus=8, policy_gpus=[1, 1, 2, 3, 4, 5, 6, 7],
+        args = SimpleNamespace(model='pi05', num_envs=1, gpus=1, policy_gpus=[0],
             plan=new / 'deployment/plan.json', checkpoint_base=checkpoint,
             source=old / 'output', destination=new / 'output', predecessor_job_id='old-job',
             compatible_predecessor_root=old)
@@ -39,7 +39,7 @@ class TransportMigrationTests(unittest.TestCase):
         evaluation.profile = new / files[-1]
         evaluation.binding = {'source_manifest_sha256': digest(new / 'deployment/source-manifest.json'),
             'plan_sha256': digest(args.plan), 'profile_sha256': digest(evaluation.profile),
-            'checkpoint_base': str(checkpoint), 'algorithm': 'serial', 'max_envs': 8}
+            'checkpoint_base': str(checkpoint), 'algorithm': 'serial', 'max_envs': 1}
         layout = old / 'layout.json'
         write_json(layout, {'layout': 0})
         episode = {'trial': 0, 'layout_sha256': digest(layout)}

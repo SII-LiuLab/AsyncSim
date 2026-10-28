@@ -34,7 +34,7 @@ class AsyncSimClient:
     """在单连接上串行关联请求和响应。"""
 
     def __init__(
-        self, uri: str, *, timeout_s: float = 10.0, max_size: int = 64 * 1024 * 1024, env_index: int = 0,
+        self, uri: str, *, timeout_s: float = 10.0, max_size: int = 64 * 1024 * 1024,
     ):
         if not isinstance(uri, str) or not uri.strip():
             raise ValueError("uri must be a non-empty string")
@@ -43,9 +43,6 @@ class AsyncSimClient:
         self.uri = uri
         self.timeout_s = float(timeout_s)
         self.max_size = max_size
-        if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index < 0:
-            raise ValueError("env_index must be a non-negative integer")
-        self.env_index = env_index
         self.episode_id: str | None = None
         self._connection: ClientConnection | None = None
         self._request_ids = itertools.count(1)
@@ -92,10 +89,10 @@ class AsyncSimClient:
         return dict(response.payload)
 
     async def health(self) -> dict[str, Any]:
-        return await self.request("health", {"env_index": self.env_index})
+        return await self.request("health")
 
     async def reset(self, *, seed: int | None = None, episode_id: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"env_index": self.env_index}
+        payload: dict[str, Any] = {}
         if seed is not None:
             payload["seed"] = seed
         if episode_id is not None:

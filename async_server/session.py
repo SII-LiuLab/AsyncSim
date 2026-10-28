@@ -24,7 +24,6 @@ class ClientSession:
     session_id: str
     cache_size: int = 256
     episode_id: str | None = None
-    env_index: int = 0
     subscriptions: set[str] = field(default_factory=set)
     closed: bool = False
     _responses: OrderedDict[str, tuple[dict[str, Any], Response]] = field(
@@ -33,10 +32,9 @@ class ClientSession:
         repr=False,
     )
 
-    def bind_episode(self, episode_id: str, env_index: int = 0) -> None:
+    def bind_episode(self, episode_id: str) -> None:
         self._ensure_open()
         self.episode_id = episode_id
-        self.env_index = env_index
         self.subscriptions.clear()
 
     def subscribe(self, streams: tuple[str, ...]) -> tuple[str, ...]:

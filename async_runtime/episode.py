@@ -233,36 +233,23 @@ class AsyncEpisodeRuntime:
         return self.info()
 
     def tick(self, dt: float | None = None) -> list[StreamPacket]:
-        sim_ts = self.begin_tick(dt)
-        if sim_ts is None:
-            return []
-        if self._physics_handler is not None:
-            self._physics_handler(sim_ts, self.physics_dt if dt is None else dt)
-        return self.complete_tick(sim_ts)
-
-    def begin_tick(self, dt: float | None = None, *, sim_ts: float | None = None) -> float | None:
-        """Apply due commands before a standalone or shared physics step."""
         self._require_episode()
         if self.state == EpisodeState.READY:
             self.start()
         if self.state not in (EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
-            return None
+            return []
         if dt is None:
             dt = self.physics_dt
-        if sim_ts is None:
-            self.clock.advance(dt)
-        else:
-            self.clock.sleep_until(sim_ts)
+        self.clock.advance(dt)
         sim_ts = self.clock.now()
         self.metrics_recorder.tick()
 
         if self.state == EpisodeState.RUNNING:
             self._apply_due_command(sim_ts)
 
-        return sim_ts
+        if self._physics_handler is not None:
+            self._physics_handler(sim_ts, dt)
 
-    def complete_tick(self, sim_ts: float) -> list[StreamPacket]:
-        """Capture and deliver streams after physics has advanced."""
         if self._chunk_mode and self._command_ready():
             self.action_chunks.complete_action(sim_ts)
         packets = []

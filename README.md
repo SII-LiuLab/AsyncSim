@@ -93,14 +93,6 @@ SEED=0 bash scripts/run_pi05_insert_tubes_zero_delay.sh
 
 分终端启动、配置细节、100 次评测与断点续跑见 [Pi_05 RTC 插管运行说明](docs/PI05_INSERT_TUBES_ZERO_DELAY.zh-CN.md)。其他任务及 default/RTC 对照见 [基准运行指南](docs/ASYNC_BENCHMARK.md) 和 [实验配置目录](manimux/manimux/configs/experiments/asyncsim)。
 
-## 多环境并行评测
-
-支持 **一个 Isaac Sim 实例 + N 个环境 + N 个独立 policy 服务**。仿真主线程统一推进物理，每个环境拥有独立的 ManiMux controller、命令队列、观测缓存和结果；慢推理不会阻塞其他环境的请求，但共享 GPU 仍存在显存和计算竞争。不实现共享权重或推理 batching。
-
-仿真入口指定 `--num-envs N`，评测入口使用 `--policy-urls URL_0 ... URL_N-1`，按 URL 顺序绑定环境。首版采用整批 reset：所有环境结束后才开始下一批，seed 数量必须是 N 的整数倍。每个 episode 独立保存产物。
-
-完整命令、模型端口配置、超时及失败处理见 [多环境并行运行说明](docs/PARALLEL_SIMULATION.md)。目前已覆盖双 policy mock 服务、真实 WebSocket 和 ManiMux worker 联调；本次变更尚未运行真实 Isaac/GPU/模型的多环境闭环。
-
 ## 异步配置与时间语义
 
 profile 位于 `async_config/profiles/`，可通过 `extends` 继承并覆盖字段。例如，在该目录新增一个基于 Pi_05 零延迟配置的相机延迟实验：

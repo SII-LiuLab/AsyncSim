@@ -280,6 +280,13 @@ class ManiMuxBenchmarkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SystemExit):
             _parser().parse_args(args + ["--controller", "legacy"])
 
+    async def test_entry_rejects_retired_multiple_policy_endpoints(self):
+        args = ["--experiment", "experiment.yaml", "--task", "task", "--policy", "policy",
+                "--checkpoint", "checkpoint", "--profile", "profile.yml", "--seeds", "1"]
+        with self.assertRaises(SystemExit) as error:
+            _parser().parse_args(args + ["--policy-urls", "ws://localhost:20766", "ws://localhost:20767"])
+        self.assertEqual(error.exception.code, 2)
+
     async def test_entry_selects_runtime_and_writes_merged_manifest(self):
         experiment = ROOT / "manimux/manimux/configs/experiments/asyncsim/fake_joint.yaml"
         with tempfile.TemporaryDirectory() as directory:

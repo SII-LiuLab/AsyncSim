@@ -38,7 +38,7 @@ class CampaignTopologyTests(unittest.TestCase):
                 '--policy-gpus', *map(str, policies), '--plan', '/plan', '--output', '/output']
 
     def test_valid_async_topology_reaches_qz_guard_without_loading_any_model(self):
-        args = self.arguments('async_serial', 4, 8, [1, 1, 1, 1, 2, 2, 3, 3])
+        args = self.arguments('async_serial', 1, 1, [0])
         with patch.object(campaign.sys, 'argv', args):
             with self.assertRaisesRegex(RuntimeError, 'restricted to QZ'):
                 campaign.main()
@@ -57,6 +57,7 @@ class CampaignTopologyTests(unittest.TestCase):
 
     def test_missing_service_or_unused_allocated_gpu_is_rejected(self):
         for mode, gpus, envs, policies in (
+            ('async_serial', 4, 8, [1, 1, 1, 1, 2, 2, 3, 3]),
             ('async_serial', 4, 8, [1, 2, 3]),
             ('async_serial', 4, 8, [1] * 8),
             ('native_sync', 8, 8, [1]),

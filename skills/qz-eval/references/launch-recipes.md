@@ -125,20 +125,20 @@ kill unrelated services. XR1/OpenWAM use `manimux.servers.asyncsim_xr1` /
 `asyncsim_openwam`, their model environments and corresponding experiments,
 policy identities and checkpoint contracts. Check support before substitution.
 
-For a prepared multi-env Pi05 deployment, the supervisor command shape is:
+For a prepared single-environment Pi05 deployment, the supervisor command is:
 
 ```bash
-"$RUNTIME_PYTHON" scripts/run_pi05_parallel_eval.py \
+"$RUNTIME_PYTHON" scripts/run_pi05_async_eval.py \
   --plan "$PLAN" --checkpoint-base "$CHECKPOINT_BASE" \
   --model-python "$MODEL_PYTHON" --sim-python "$SIM_PYTHON" \
   --runner-python "$RUNTIME_PYTHON" --output "$OUTPUT" \
-  --num-envs 3 --gpu-count 4 --policy-gpus 1 2 3 \
+  --num-envs 1 --gpu-count 1 --policy-gpus 0 \
   --algorithm serial --episodes 100
 ```
 
-This uses a four-GPU allocation: GPU0 sim and three independent policies on
-GPU1/GPU2/GPU3. Recheck the available platform spec before submitting; do not
-assume arbitrary GPU counts can be requested just because the CLI accepts them.
+This uses one GPU for the simulator and one policy service. For a dedicated
+policy GPU, use two allocated GPUs and `--gpu-count 2 --policy-gpus 1`.
+Asynchronous evaluation rejects multiple environments or multiple policy GPUs.
 `CHECKPOINT_BASE` contains `checkpoints/RoboDojo-sim-arx_x5-joint-0/59999/`.
 The default algorithm is **RTC**: pass `--algorithm serial` or `--algorithm rtc`
 explicitly. This supervisor fixes the zero-delay Pi05 profile and checkpoint
@@ -153,7 +153,7 @@ matching `deployment/preparation-ready.json`. Generate it using the real
 matching plan/source/assets; never fabricate it. Preparation consumes a GPU,
 exercises synthetic forward/JIT and scores zero episodes. Another algorithm's
 receipt is not automatically compatible. Still gate each formal node and
-warm up each independent policy.
+warm up the policy.
 
 Pi05/OpenWAM `run_*_eval_campaign.py --mode async_serial` wrap node gates and
 call evaluation classes directly; they have a different preparation contract.
@@ -161,33 +161,20 @@ They accept `--plan`, `--output`, `--gpus`, `--num-envs`, `--policy-gpus`, not
 generic RTC/profile/checkpoint overrides. Their environment paths and manifests
 are deployment-bound; inspect source instead of copying dated commands.
 
-## GPU Placement and Vectorization
+## GPU Placement
 
-- GPU indices are allocation-local. Record visible UUIDs and parent/child
-  `CUDA_VISIBLE_DEVICES` mappings. A policy exposing only allocated GPU7 sees
-  its device as `cuda:0`, not the simulator's allocated GPU0.
-- Pi05 supports repeated policy indices. `--num-envs 8 --gpu-count 8
-  --policy-gpus 1 2 3 4 5 6 7 7` means one Isaac on GPU0 plus eight policies,
-  two sharing GPU7. Legacy defaults `0..N-1` share GPU0 with policy0. One policy
-  per dedicated GPU plus a dedicated simulator needs N+1 GPUs.
-- Native sync has one model service: the campaign all-GPUs-assigned rule permits
-  one or two allocated GPUs for Pi05, and two for current OpenWAM. OpenWAM async
-  requires distinct policy GPUs excluding GPU0; repeated Pi05 placement indices
-  are not supported by the current OpenWAM campaign.
-- Colocated services retain independent weight copies, RNG/history and ports,
-  not shared weights. Disable JAX preallocation; measure steady-state and
-  compile/render VRAM peaks and actual episodes/GPU-hour. Pi05 loads/warms
-  services sequentially per shared GPU. Sharing guarantees neither simultaneous
-  GPU execution nor improved throughput. Never generate synthetic GPU load.
-- A density pilot needs authorization and separate results. The October 16
-  four-GPU pilot was cancelled while queued: its proposed `1 1 1 1 2 2 3 3`
-  policy placement has no measured rollout result. Do not restart it or call
-  it validated based on configuration tests alone.
-- Vector slots share a task/profile/experiment/checkpoint per fixed batch and
-  collective reset. No dynamic refill, heterogeneous tasks or shared-weight
-  server is implemented. Raw benchmark needs complete batches; the supervisor
-  handles tails with a smaller-width simulator. Terminal slots retain results
-  while the shared physical scene continues; there is no independent PhysX pause.
+- GPU indices are allocation-local. Record UUIDs and parent/child
+  `CUDA_VISIBLE_DEVICES` mappings. A policy exposing allocated GPU1 sees
+  `cuda:0`; that is not the simulator's allocated GPU0.
+- Async supports one environment and one policy service, sharing GPU0 or using
+  a dedicated GPU1. Disable JAX preallocation when sharing with Isaac and
+  measure runtime/compilation memory peaks. Never generate synthetic GPU load.
+- Native synchronous clients retain their own multi-environment batching with
+  one model service. Do not confuse that path with the removed asynchronous
+  vector-slot implementation.
+- Historical multi-service results and cancelled-pilot receipts remain evidence,
+  not supported launch recipes. The proposed environment scheduler and shared
+  batched model service are not implemented.
 
 ## Submission Boundary
 

@@ -13,7 +13,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from run_pi05_parallel_eval import Evaluation, digest, stop, write_json
+from run_pi05_async_eval import Evaluation, digest, stop, write_json
 from eval_layout_progress import campaign_outcome
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +56,9 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.gpus <= 8 or not 1 <= args.num_envs <= 8:
         parser.error('gpus and num-envs must be 1..8')
-    services = args.num_envs if args.mode == 'async_serial' else 1
+    if args.mode == 'async_serial' and args.num_envs != 1:
+        parser.error('Async evaluation supports only --num-envs 1')
+    services = 1
     if len(args.policy_gpus) != services or {0, *args.policy_gpus} != set(range(args.gpus)):
         parser.error('Every allocated GPU must host the simulator or selected model services')
     if not ROOT.is_relative_to(BASE):

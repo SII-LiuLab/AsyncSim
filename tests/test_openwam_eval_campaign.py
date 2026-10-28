@@ -35,12 +35,12 @@ class OpenWAMEvaluationTests(unittest.TestCase):
     def test_only_single_environment_async_can_colocate_policy_and_simulator(self):
         for mode, gpus, envs, policies in (
             ('async_serial', 1, 1, [0]), ('async_serial', 2, 1, [1]),
-            ('async_serial', 8, 7, list(range(1, 8))), ('native_sync', 2, 2, [1]),
+            ('native_sync', 2, 2, [1]),
         ):
             with self.subTest(mode=mode, gpus=gpus, envs=envs):
                 campaign.validate_gpu_placement(mode, gpus, envs, policies)
         for mode, gpus, envs, policies in (
-            ('native_sync', 1, 1, [0]), ('async_serial', 1, 2, [0, 0]),
+            ('async_serial', 8, 7, list(range(1, 8))), ('native_sync', 1, 1, [0]), ('async_serial', 1, 2, [0, 0]),
             ('async_serial', 2, 2, [0, 1]), ('async_serial', 2, 1, [0]),
             ('async_serial', 3, 2, [1, 1]), ('async_serial', 0, 1, [0]),
         ):
@@ -79,7 +79,7 @@ class OpenWAMEvaluationTests(unittest.TestCase):
 
     def test_async_configuration_uses_serial_32_step_pose_policy(self):
         evaluation = object.__new__(campaign.OpenWAMEvaluation)
-        evaluation.args = SimpleNamespace(checkpoint_base=Path('/trained'), policy_port=22766, num_envs=7)
+        evaluation.args = SimpleNamespace(checkpoint_base=Path('/trained'), policy_port=22766, num_envs=1)
         evaluation.manifest = self.manifest()
         with tempfile.TemporaryDirectory() as directory:
             experiment, stations = evaluation.configurations('insert_tubes', Path(directory))
@@ -90,9 +90,9 @@ class OpenWAMEvaluationTests(unittest.TestCase):
             self.assertEqual(cfg['inference']['chunk_policy_steps'], 32)
             self.assertEqual(cfg['policy']['options']['action_format'], 'pose')
             self.assertTrue(Path(cfg['robot']['config']).is_file())
-            self.assertEqual(len(stations), 7)
-            servers = [yaml.safe_load((experiment.parent / f'policy{i}.yaml').read_text()) for i in range(7)]
-            self.assertEqual([s['port'] for s in servers], list(range(22766, 22773)))
+            self.assertEqual(len(stations), 1)
+            servers = [yaml.safe_load((experiment.parent / f'policy{i}.yaml').read_text()) for i in range(1)]
+            self.assertEqual([s['port'] for s in servers], [22766])
             self.assertTrue(all(s['ckpt_dir'] == '/trained' for s in servers))
 
     def test_trained_checkpoint_hash_check_rejects_changed_file(self):

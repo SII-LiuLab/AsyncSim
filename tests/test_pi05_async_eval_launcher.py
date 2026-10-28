@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("pi05_parallel_launcher", ROOT / "scripts/run_pi05_parallel_eval.py")
+spec = importlib.util.spec_from_file_location("pi05_async_launcher", ROOT / "scripts/run_pi05_async_eval.py")
 launcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher)
 deploy_spec = importlib.util.spec_from_file_location("pi05_qz_deploy", ROOT / "scripts/prepare_pi05_qz_eval.py")
@@ -25,42 +25,30 @@ class BatchTests(unittest.TestCase):
     def episodes(self, count):
         return [{"trial": index, "eval_seed": index % 3, "layout_id": index // 3} for index in range(count)]
 
-    def test_exact_hundred_has_complete_small_tail_batches(self):
+    def test_layouts_are_scheduled_individually_without_changing_identity(self):
         episodes = self.episodes(100)
-        groups = launcher.batches(episodes, 8)
+        groups = launcher.batches(episodes, 1)
+        self.assertTrue(all(len(batch) == 1 for batch in groups))
         self.assertEqual(sorted(e["trial"] for batch in groups for e in batch), list(range(100)))
-        self.assertEqual([len(batch) for batch in groups], [8, 8, 8, 8, 2, 8, 8, 8, 8, 1, 8, 8, 8, 8, 1])
-        self.assertTrue(all(len({e["eval_seed"] for e in batch}) == 1 for batch in groups))
+        with self.assertRaisesRegex(ValueError, "one environment"):
+            launcher.batches(episodes, 8)
 
-    def test_planned_repeated_layouts_do_not_collide_in_one_benchmark(self):
-        episodes = [{"trial": i, "eval_seed": 0, "layout_id": i % 3} for i in range(8)]
-        groups = launcher.batches(episodes, 8)
-        self.assertEqual([len(batch) for batch in groups], [3, 3, 2])
-        self.assertTrue(all(len({e["layout_id"] for e in batch}) == len(batch) for batch in groups))
+    def test_resume_keeps_the_pending_trials(self):
+        episodes = [e for e in self.episodes(100) if e["trial"] not in {0, 3, 8, 99}]
+        groups = launcher.batches(episodes, 1)
+        self.assertEqual(sorted(e["trial"] for batch in groups for e in batch),
+                         [i for i in range(100) if i not in {0, 3, 8, 99}])
 
-    def test_resume_does_not_change_pending_identity(self):
-        episodes = self.episodes(100)
-        pending = [episode for episode in episodes if episode["trial"] not in {0, 3, 8, 99}]
-        groups = launcher.batches(pending, 8)
-        self.assertEqual(
-            sorted(e["trial"] for batch in groups for e in batch), [i for i in range(100) if i not in {0, 3, 8, 99}]
-        )
-
-    def test_pilot_selects_full_width_matched_layouts_without_rewriting_plan(self):
+    def test_subset_selects_original_frozen_trials(self):
         episodes = self.episodes(100)
         ids = list(range(0, 24, 3))
         selected = launcher.select_episodes({"episodes": episodes}, 8, ids)
         self.assertEqual([e["trial"] for e in selected], ids)
-        self.assertEqual(launcher.batches(selected, 8), [selected])
         self.assertTrue(all(selected[i] is episodes[trial] for i, trial in enumerate(ids)))
         for invalid, limit in (([101], 8), (ids, 4)):
             with self.assertRaises(ValueError):
                 launcher.select_episodes({"episodes": episodes}, limit, invalid)
 
-    def test_all_official_task_limits_are_read_without_importing_isaac(self):
-        plan = json.loads((ROOT / "async_eval_result/xr1_qz_20261010/deployment/eval-plan.json").read_text())
-        self.assertEqual(len(plan["tasks"]), 54)
-        self.assertTrue(all(launcher.step_limit(task["name"]) > 0 for task in plan["tasks"]))
 
 
 class ResultTests(unittest.TestCase):
@@ -202,12 +190,12 @@ class ResultTests(unittest.TestCase):
                     records = evaluation.save_results("insert_tubes", episodes, attempt, root / "output", 1, 1)
                 self.assertEqual([record["episode"]["trial"] for record in records], [0, 2])
 
-    def test_invalid_clutter_limit_is_rejected_before_upstream_imports(self):
+    def test_multiple_environments_are_rejected_before_upstream_imports(self):
         from async_server.robodojo import build_robodojo_config
+        for count in (0, -1, True, 2, 8):
+            with self.subTest(count=count), self.assertRaises((TypeError, ValueError)):
+                build_robodojo_config("insert_tubes", num_envs=count)
 
-        for value in (0, -1, True):
-            with self.subTest(value=value), self.assertRaises((TypeError, ValueError)):
-                build_robodojo_config("insert_tubes", clutter_env_limit=value)
 
     def test_cleanup_targets_only_owned_process_group(self):
         with patch.object(launcher.os, "killpg") as kill:
@@ -224,10 +212,10 @@ class ResultTests(unittest.TestCase):
 
 
 class DeploymentGateTests(unittest.TestCase):
-    def test_single_simulator_remains_on_gpu_zero_with_colocated_policy_services(self):
+    def test_single_simulator_remains_on_gpu_zero(self):
         with tempfile.TemporaryDirectory() as directory:
             evaluation = object.__new__(launcher.Evaluation)
-            evaluation.args = SimpleNamespace(num_envs=8, sim_python=Path('/sim/python'), sim_port=20765)
+            evaluation.args = SimpleNamespace(num_envs=1, sim_python=Path('/sim/python'), sim_port=20765)
             evaluation.profile = Path('/profile.yml')
             evaluation.sim = None
             evaluation.sim_key = None
@@ -238,15 +226,15 @@ class DeploymentGateTests(unittest.TestCase):
             with (patch.object(launcher, 'port_open', return_value=False),
                   patch.object(evaluation, 'start', return_value=simulator) as start,
                   patch.object(evaluation, 'ready')):
-                evaluation.start_sim('insert_tubes', 0, 8, output)
-                evaluation.start_sim('insert_tubes', 0, 8, output)
+                evaluation.start_sim('insert_tubes', 0, 1, output)
+                evaluation.start_sim('insert_tubes', 0, 1, output)
             self.assertEqual(start.call_count, 1)
             command = start.call_args.args[0]
             self.assertEqual(command[command.index('--device-id') + 1], '0')
-            self.assertEqual(command[command.index('--num-envs') + 1], '8')
-            count, policies = launcher.gpu_placement(8, [1, 2, 3, 4, 5, 6, 7, 7], 8)
-            self.assertEqual(count, 8)
-            self.assertEqual(len(policies), 8)
+            self.assertEqual(command[command.index('--num-envs') + 1], '1')
+            count, policies = launcher.gpu_placement(1, [1], 2)
+            self.assertEqual(count, 2)
+            self.assertEqual(len(policies), 1)
 
     def test_serial_only_exercises_default_sampling(self):
         self.assertEqual(launcher.sampling_modes("serial"), ("default",))
@@ -258,7 +246,7 @@ class DeploymentGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             evaluation = object.__new__(launcher.Evaluation)
             evaluation.algorithm = "serial"
-            evaluation.args = SimpleNamespace(num_envs=2, policy_port=21000,
+            evaluation.args = SimpleNamespace(num_envs=1, policy_port=21000,
                                               checkpoint_base=Path(directory) / "own-checkpoint")
             experiment, stations = evaluation.configurations("insert_tubes", Path(directory))
             cfg = launcher.yaml.safe_load(experiment.read_text())
@@ -268,96 +256,31 @@ class DeploymentGateTests(unittest.TestCase):
             self.assertEqual(cfg["inference"]["action_start_mode"], "first_step_when_ready")
             self.assertNotIn("rtc", cfg["inference"])
             self.assertEqual(cfg["policy"]["horizon_policy_steps"], 50)
-            self.assertEqual(len(stations), 2)
+            self.assertEqual(len(stations), 1)
             for station in stations:
                 bound = launcher.yaml.safe_load(station.read_text())
                 self.assertEqual(bound["paths"]["checkpoints"], str(evaluation.args.checkpoint_base))
 
-    def test_gpu_mapping_preserves_default_and_allows_independent_colocated_services(self):
-        self.assertEqual(launcher.gpu_placement(8, None, None), (8, tuple(range(8))))
-        mapping = [1, 1, 1, 1, 2, 2, 3, 3]
-        self.assertEqual(launcher.gpu_placement(8, mapping, 4), (4, tuple(mapping)))
-        self.assertEqual(launcher.gpu_placement(2, [0, 0], 1), (1, (0, 0)))
-        for devices, count in (([0], 1), ([-1, 0], 1), ([0, 2], 2), ([0, 1], 0), ([0, 1], 9)):
-            with self.subTest(devices=devices, count=count), self.assertRaises(ValueError):
-                launcher.gpu_placement(2, devices, count)
+    def test_gpu_mapping_allows_only_one_environment_and_policy(self):
+        self.assertEqual(launcher.gpu_placement(1, None, None), (1, (0,)))
+        self.assertEqual(launcher.gpu_placement(1, [1], 2), (2, (1,)))
+        for envs, devices, count in ((8, [1] * 8, 2), (2, [0, 0], 1),
+                                    (1, [0, 1], 2), (1, [2], 3), (1, [0], 2)):
+            with self.subTest(envs=envs, devices=devices), self.assertRaises(ValueError):
+                launcher.gpu_placement(envs, devices, count)
 
-    def test_same_gpu_services_load_and_warmup_sequentially_with_unique_identities(self):
-        with tempfile.TemporaryDirectory() as directory:
-            evaluation = object.__new__(launcher.Evaluation)
-            evaluation.args = SimpleNamespace(num_envs=2, policy_port=21000, model_python=Path("model"))
-            evaluation.output = Path(directory)
-            evaluation.policy_gpus = (1, 1)
-            evaluation.models = []
-            order = []
+    def test_old_vector_cli_is_rejected_before_configuration_or_gpu_work(self):
+        arguments = ["eval", "--plan", "/plan", "--checkpoint-base", "/checkpoint",
+                     "--model-python", "/model", "--sim-python", "/sim", "--output", "/output",
+                     "--num-envs", "8"]
+        with patch.object(launcher.sys, "argv", arguments), self.assertRaises(SystemExit) as error:
+            launcher.main()
+        self.assertEqual(error.exception.code, 2)
 
-            def start(command, log, *, gpu):
-                order.append(("start", gpu, command[-1]))
-                return Mock()
 
-            def warmup(index, task):
-                order.append(("warmup", index))
-                return {"env_index": index, "gpu": 1, "backend": {"server_instance_id": str(index)}}
 
-            with (
-                patch.object(launcher, "port_open", return_value=False),
-                patch.object(evaluation, "start", side_effect=start),
-                patch.object(evaluation, "ready") as ready,
-                patch.object(evaluation, "warmup", side_effect=warmup),
-            ):
-                evaluation.start_models("insert_tubes", Path("experiment"), [Path("env0"), Path("env1")])
-            self.assertEqual(order, [("start", 1, "env0"), ("warmup", 0),
-                                     ("start", 1, "env1"), ("warmup", 1)])
-            self.assertEqual(ready.call_count, 2)
-            self.assertEqual(len(evaluation.models), 2)
-            metadata = json.loads(next((Path(directory) / "insert_tubes").glob("warmup-*.json")).read_text())
-            self.assertEqual([m["gpu"] for m in metadata], [1, 1])
-            self.assertEqual(len({m["backend"]["server_instance_id"] for m in metadata}), 2)
 
-    def test_failed_calibration_blocks_all_formal_trials(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            checkpoint_manifest = root / "deployment/checkpoint-manifest.json"
-            launcher.write_json(checkpoint_manifest, {})
-            model_python = root / "model/bin/python"
-            launcher.write_json(root / "deployment/preparation-ready.json", {
-                "binding": {
-                    "fixture": True,
-                    "checkpoint_manifest_sha256": launcher.digest(checkpoint_manifest),
-                    "model_python": str(model_python),
-                },
-                "real_default_and_rtc_forward": True,
-            })
-            evaluation = Mock()
-            evaluation.plan = {"tasks": [{"name": "insert_tubes"}]}
-            evaluation.binding = {"fixture": True, "max_envs": 8,
-                                  "gpu_placement": {"gpu_count": 4, "policy_gpus": [1, 1, 1, 1, 2, 2, 3, 3]}}
-            evaluation.env = {}
-            evaluation.output = root / "output"
-            evaluation.configurations.return_value = (root / "experiment", [root / "station"])
-            evaluation.calibration.side_effect = RuntimeError("pending calibration")
 
-            def gate(command, **_kwargs):
-                self.assertEqual(command[command.index("--expected-gpus") + 1], "4")
-                output = Path(command[command.index("--output") + 1])
-                launcher.write_json(output / "node-gate.json", {"icd": {"path": "fixture"}})
-
-            with (
-                patch.object(launcher, "ROOT", root),
-                patch.object(launcher, "Evaluation", return_value=evaluation),
-                patch.object(launcher.subprocess, "run", side_effect=gate),
-                patch("manimux.cli.load_config"),
-                patch.object(launcher.sys, "argv", [
-                    "eval", "--plan", str(root / "plan"), "--checkpoint-base", str(root / "weights"),
-                    "--model-python", str(model_python), "--sim-python", str(root / "sim"),
-                    "--output", str(evaluation.output), "--calibrate",
-                    "--gpu-count", "4", "--policy-gpus", "1", "1", "1", "1", "2", "2", "3", "3",
-                ]),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "formal evaluation was not started"):
-                    launcher.main()
-            evaluation.evaluate.assert_not_called()
-            evaluation.close.assert_called_once()
 
     def test_offline_preparation_reuses_model_without_install_or_download(self):
         with tempfile.TemporaryDirectory() as directory:

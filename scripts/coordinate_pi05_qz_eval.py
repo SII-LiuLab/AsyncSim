@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot authorized handoff: CPU assets -> real GPU preparation -> one 8-GPU eval."""
+"""One-shot authorized handoff: CPU assets -> GPU preparation -> single-environment eval."""
 
 from datetime import datetime, timezone
 import argparse
@@ -156,18 +156,17 @@ print(json.dumps({{'returncode':result.returncode,'log_tail':(root/'deployment/c
                 evaluation = json.loads((output / "job.created.json").read_text())
                 state, action = confirmed_disposition(
                     lambda: recovery.summary(recovery.call("GetJob", {"job_id": evaluation["job_id"]})),
-                    gpu_count=8, project=project,
+                    gpu_count=1, project=project,
                 )
                 recovery.atomic_json(output / "job.latest.json", state)
                 progress = json.loads(access.execute(f"""import json
 from pathlib import Path
 root=Path({remote!r})/'async_eval_result/pi05_rtc_alltasks_100'
 formal=[str(p) for p in root.glob('*/trial*/completed.json')]
-calibration=root/'calibration/comparison.json'
-print(json.dumps({{'formal_completed_markers':len(formal),'calibration_complete':calibration.is_file(),'calibration':json.loads(calibration.read_text()) if calibration.is_file() else None}}))
+print(json.dumps({{'formal_completed_markers':len(formal)}}))
 """, timeout=120))
                 recovery.atomic_json(output / "rollout.latest.json", progress)
-                if progress["formal_completed_markers"] and progress["calibration_complete"]:
+                if progress["formal_completed_markers"]:
                     record("formal_rollout_observed", state=state, progress=progress)
                     return 0
                 if action == "failed":

@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from eval_layout_progress import campaign_outcome, digest, write_json
-from run_pi05_parallel_eval import Evaluation, ROOT
+from run_pi05_async_eval import Evaluation, ROOT
 
 
 TRANSPORT_ONLY_CHANGES = frozenset({
@@ -65,6 +65,8 @@ def compatible_predecessor(evaluation, root: Path):
 
 
 def migrate(args) -> dict:
+    if args.num_envs != 1:
+        raise ValueError('Async evaluation supports only one environment; preserve historical vector results in place')
     if args.model == 'openwam':
         from run_openwam_eval_campaign import OpenWAMEvaluation
         cls = OpenWAMEvaluation
@@ -124,7 +126,7 @@ def main():
     parser.add_argument('--destination', type=Path, required=True)
     parser.add_argument('--plan', type=Path, required=True)
     parser.add_argument('--checkpoint-base', type=Path, required=True)
-    parser.add_argument('--num-envs', type=int, required=True)
+    parser.add_argument('--num-envs', type=int, choices=(1,), required=True)
     parser.add_argument('--gpus', type=int, required=True)
     parser.add_argument('--policy-gpus', type=int, nargs='+', required=True)
     parser.add_argument('--predecessor-job-id', required=True)

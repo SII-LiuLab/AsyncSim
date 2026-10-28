@@ -17,7 +17,7 @@ import time
 
 import yaml
 
-from run_pi05_parallel_eval import digest, port_open, stop, write_json
+from run_pi05_async_eval import digest, port_open, stop, write_json
 from eval_layout_progress import save_skips, skipped_record, task_outcome
 
 ROOT = Path(__file__).resolve().parents[1]

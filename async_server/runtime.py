@@ -12,7 +12,6 @@ from typing import Any
 from async_runtime.action_chunk import CanonicalActionChunk
 from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
-from async_runtime.multi_environment import MultiEnvironmentRuntime
 from async_server.health import HealthStatus
 
 
@@ -38,23 +37,19 @@ class SimulatorLoop:
 
     def __init__(
         self,
-        runtime: (
-            AsyncEpisodeRuntime | MultiEnvironmentRuntime
-            | Callable[[], AsyncEpisodeRuntime | MultiEnvironmentRuntime]
-        ),
+        runtime: AsyncEpisodeRuntime | Callable[[], AsyncEpisodeRuntime],
         *,
         tick_interval_s: float = 0.001,
         command_timeout_s: float = 10.0,
     ):
-        runtime_types = (AsyncEpisodeRuntime, MultiEnvironmentRuntime)
-        if not isinstance(runtime, runtime_types) and not callable(runtime):
-            raise TypeError("runtime must be an AsyncEpisodeRuntime, MultiEnvironmentRuntime or a runtime factory")
+        if not isinstance(runtime, AsyncEpisodeRuntime) and not callable(runtime):
+            raise TypeError("runtime must be an AsyncEpisodeRuntime or a runtime factory")
         if tick_interval_s < 0.0:
             raise ValueError("tick_interval_s must be non-negative")
         if command_timeout_s <= 0.0:
             raise ValueError("command_timeout_s must be greater than zero")
-        self._runtime = runtime if isinstance(runtime, runtime_types) else None
-        self._runtime_factory = None if isinstance(runtime, runtime_types) else runtime
+        self._runtime = runtime if isinstance(runtime, AsyncEpisodeRuntime) else None
+        self._runtime_factory = None if isinstance(runtime, AsyncEpisodeRuntime) else runtime
         self.tick_interval_s = float(tick_interval_s)
         self.command_timeout_s = float(command_timeout_s)
         self._commands: Queue[_Command] = Queue()
@@ -70,7 +65,7 @@ class SimulatorLoop:
         return self._thread is not None and self._thread.is_alive()
 
     @property
-    def runtime(self) -> AsyncEpisodeRuntime | MultiEnvironmentRuntime:
+    def runtime(self) -> AsyncEpisodeRuntime:
         if self._runtime is None:
             raise SimulatorLoopError("runtime is not initialized")
         return self._runtime
@@ -141,8 +136,8 @@ class SimulatorLoop:
                 if self._runtime_factory is None:
                     raise SimulatorLoopError("runtime factory is unavailable")
                 runtime = self._runtime_factory()
-                if not isinstance(runtime, AsyncEpisodeRuntime | MultiEnvironmentRuntime):
-                    raise TypeError("runtime factory must return AsyncEpisodeRuntime or MultiEnvironmentRuntime")
+                if not isinstance(runtime, AsyncEpisodeRuntime):
+                    raise TypeError("runtime factory must return AsyncEpisodeRuntime")
                 self._runtime = runtime
         except Exception as exc:
             self._startup_error = exc
@@ -193,14 +188,10 @@ class SimulatorLoop:
 
     def _dispatch(self, operation: str, payload: dict[str, Any]) -> Any:
         env_index = payload.pop("env_index", 0)
-        coordinator = self.runtime if isinstance(self.runtime, MultiEnvironmentRuntime) else None
-        if coordinator is None:
-            if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index != 0:
-                raise ValueError("single-environment runtime requires env_index=0")
-            runtime = self.runtime
-        else:
-            runtime = coordinator.environment(env_index)
-        last_error = self._last_error or (None if coordinator is None else coordinator.preparation_error)
+        if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index != 0:
+            raise ValueError("single-environment runtime requires env_index=0")
+        runtime = self.runtime
+        last_error = self._last_error
         if operation == "health":
             episode = runtime.info().to_dict() if runtime.episode_id is not None else None
             result = HealthStatus(
@@ -213,32 +204,19 @@ class SimulatorLoop:
             result["canonical_group_dims"] = runtime.command_group_dims
             result["command_action_space"] = runtime.command_action_space
             result["action_chunk"] = runtime.action_chunk_status()
-            result["num_envs"] = 1 if coordinator is None else coordinator.num_envs
-            result["env_index"] = env_index
+            result["num_envs"] = 1
             return result
         if operation == "reset":
-            if coordinator is not None:
-                result = coordinator.reset_environment(
-                    env_index, session_id=payload["session_id"], seed=payload.get("seed"),
-                    episode_id=payload.get("episode_id"), recording_directory=payload.get("recording_directory"),
-                )
-            else:
-                result = runtime.reset(
-                    seed=payload.get("seed"), episode_id=payload.get("episode_id"),
-                    recording_directory=payload.get("recording_directory"),
-                ).to_dict()
+            result = runtime.reset(
+                seed=payload.get("seed"), episode_id=payload.get("episode_id"),
+                recording_directory=payload.get("recording_directory"),
+            ).to_dict()
             self._last_error = None
             self._auto_tick = True
             return result
 
         expected_episode = payload.pop("expected_episode", None)
-        if operation == "safe_hold" and coordinator is not None and payload.get("release_owner"):
-            coordinator.release_environment(env_index, payload["session_id"])
         self._ensure_episode(expected_episode, runtime)
-        if coordinator is not None and coordinator.preparation_error is not None and operation != "safe_hold":
-            if coordinator.preparation_exception is not None:
-                raise coordinator.preparation_exception
-            raise SimulatorLoopError(coordinator.preparation_error)
         if operation == "streams":
             return tuple(sorted(runtime.stream_scheduler.registrations()))
         if operation == "poll":
@@ -282,8 +260,6 @@ class SimulatorLoop:
             )
 
     def _should_tick(self) -> bool:
-        if isinstance(self.runtime, MultiEnvironmentRuntime):
-            return self._auto_tick and self.runtime.should_tick
         return self._auto_tick and self.runtime.episode_id is not None and self.runtime.state in self.ACTIVE_STATES
 
     def _tick_once(self) -> None:

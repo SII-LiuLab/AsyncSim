@@ -7,7 +7,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
-from run_pi05_parallel_eval import digest, step_limit, write_json
+from run_pi05_async_eval import digest, step_limit, write_json
 
 
 def shard_plan(plan: dict, count: int, limits: dict[str, int]) -> list[dict]:
