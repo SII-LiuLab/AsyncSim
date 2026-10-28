@@ -10,3 +10,4 @@ checkpoints
 *weekly*/
 !/skills/qz-eval/
 !/skills/qz-eval/**
+/paper-report-storyline.md
