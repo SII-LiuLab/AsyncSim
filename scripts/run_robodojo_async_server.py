@@ -59,6 +59,7 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
         raise ValueError("--export-motor-config requires --control-chain motor")
 
     def runtime_factory():
+        env = None
         try:
             config = build_robodojo_config(
                 args.task_name,
@@ -84,12 +85,18 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
             return bundle.runtime
         except BaseException:
             traceback.print_exc()
+            if env is not None:
+                try:
+                    env.close()
+                except Exception:
+                    traceback.print_exc()
             raise
 
     simulator = SimulatorLoop(
         runtime_factory,
         tick_interval_s=args.tick_interval,
         command_timeout_s=args.startup_timeout,
+        rebuild_on_reset=True,
     )
     transport = WebSocketTransportThread(
         WebSocketTransport(
