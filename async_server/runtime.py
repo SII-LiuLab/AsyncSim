@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import gc
 from queue import Empty, Queue
 from threading import Event, Thread, current_thread
 import time
@@ -43,6 +44,7 @@ class SimulatorLoop:
         *,
         tick_interval_s: float = 0.001,
         command_timeout_s: float = 10.0,
+        rebuild_on_reset: bool = False,
     ):
         if not isinstance(runtime, self.RUNTIME_TYPE) and not callable(runtime):
             raise TypeError("runtime must be an AsyncEpisodeRuntime or a runtime factory")
@@ -52,6 +54,14 @@ class SimulatorLoop:
             raise ValueError("command_timeout_s must be greater than zero")
         self._runtime = runtime if isinstance(runtime, self.RUNTIME_TYPE) else None
         self._runtime_factory = None if isinstance(runtime, self.RUNTIME_TYPE) else runtime
+        if not isinstance(rebuild_on_reset, bool):
+            raise TypeError("rebuild_on_reset must be a boolean")
+        if rebuild_on_reset and self._runtime_factory is None:
+            raise ValueError("rebuild_on_reset requires a runtime factory")
+        self.rebuild_on_reset = rebuild_on_reset
+        self._reset_attempts = 0
+        self._runtime_generation = int(self._runtime is not None)
+        self._rebuild_error: str | None = None
         self.tick_interval_s = float(tick_interval_s)
         self.command_timeout_s = float(command_timeout_s)
         self._commands: Queue[_Command] = Queue()
@@ -141,6 +151,7 @@ class SimulatorLoop:
                 if not isinstance(runtime, self.RUNTIME_TYPE):
                     raise TypeError(f"runtime factory must return {self.RUNTIME_TYPE.__name__}")
                 self._runtime = runtime
+                self._runtime_generation += 1
         except Exception as exc:
             self._startup_error = exc
             self._started.set()
@@ -168,6 +179,36 @@ class SimulatorLoop:
                 self.runtime.close()
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
+
+    def _rebuild_runtime(self) -> None:
+        # Native close replaces the USD stage. Release all old bindings before
+        # allocating the new camera and IK resources on this same owner thread.
+        replacement = None
+        try:
+            self.runtime.close()
+            gc.collect()
+            replacement = self._runtime_factory()
+            if replacement is self._runtime:
+                raise RuntimeError("runtime factory reused the closed runtime")
+            if not isinstance(replacement, self.RUNTIME_TYPE):
+                raise TypeError("runtime factory must return AsyncEpisodeRuntime")
+        except Exception as exc:
+            if isinstance(replacement, self.RUNTIME_TYPE) and replacement is not self._runtime:
+                try:
+                    replacement.close()
+                except Exception:
+                    pass
+            self._rebuild_error = f"{type(exc).__name__}: {exc}"
+            raise SimulatorLoopError("stage rebuild failed; restart the simulator process") from exc
+        self._runtime = replacement
+        self._runtime_generation += 1
+
+    def _episode_lifecycle(self) -> dict[str, Any]:
+        return {
+            "execution": "rebuild_stage_per_episode_v1" if self.rebuild_on_reset else "reuse_runtime",
+            "runtime_generation": self._runtime_generation,
+            "reset_attempts": self._reset_attempts,
+        }
 
     def _drain_commands(self, limit: int = 64) -> bool:
         processed = False
@@ -209,12 +250,27 @@ class SimulatorLoop:
             result["command_action_space"] = runtime.command_action_space
             result["action_chunk"] = runtime.action_chunk_status()
             result["num_envs"] = 1
+            result["episode_lifecycle"] = self._episode_lifecycle()
             return result
         if operation == "reset":
-            result = runtime.reset(
-                seed=payload.get("seed"), episode_id=payload.get("episode_id"),
-                recording_directory=payload.get("recording_directory"),
-            ).to_dict()
+            self._auto_tick = False
+            try:
+                if self._rebuild_error is not None:
+                    raise SimulatorLoopError("stage rebuild failed; restart the simulator process")
+                if self.rebuild_on_reset and self._reset_attempts:
+                    self._rebuild_runtime()
+                    runtime = self.runtime
+                self._reset_attempts += 1
+                episode_id = payload.get("episode_id")
+                if self.rebuild_on_reset and not episode_id:
+                    episode_id = f"episode-{self._reset_attempts:06d}"
+                result = runtime.reset(
+                    seed=payload.get("seed"), episode_id=episode_id,
+                    recording_directory=payload.get("recording_directory"),
+                ).to_dict()
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                raise
             self._last_error = None
             self._auto_tick = True
             return result
@@ -248,7 +304,7 @@ class SimulatorLoop:
                 raise TypeError("chunk must be a CanonicalActionChunk")
             return runtime.submit_action_chunk(chunk)
         if operation == "get_metrics":
-            return runtime.metrics()
+            return {**runtime.metrics(), "episode_lifecycle": self._episode_lifecycle()}
         if operation == "get_result":
             return runtime.result()
         if operation == "safe_hold":

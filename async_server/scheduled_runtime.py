@@ -4,17 +4,32 @@ import time
 
 from async_benchmark.scheduled_robodojo_runtime import ScheduledRoboDojoRuntime
 from async_runtime.env_execution_gate import GateState, RequestIdentity
-from async_server.runtime import EpisodeMismatchError, SimulatorLoop
+from async_server.runtime import EpisodeMismatchError, SimulatorLoop, SimulatorLoopError
 
 
 class ScheduledSimulatorLoop(SimulatorLoop):
     RUNTIME_TYPE = ScheduledRoboDojoRuntime
     supports_env_routing = True
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, rebuild_on_group=False, **kwargs):
         super().__init__(*args, **kwargs)
+        if not isinstance(rebuild_on_group, bool):
+            raise TypeError("rebuild_on_group must be a boolean")
+        if rebuild_on_group and self._runtime_factory is None:
+            raise ValueError("rebuild_on_group requires a runtime factory")
+        if self.rebuild_on_reset:
+            raise ValueError("scheduled mode rebuilds at group boundaries only")
+        self.rebuild_on_group = rebuild_on_group
+        self._group_generation = 0
         self._bindings = {}
         self._group_owner = None
+
+    def _episode_lifecycle(self):
+        return {
+            **super()._episode_lifecycle(),
+            "execution": "rebuild_stage_per_group_v1" if self.rebuild_on_group else "reuse_runtime",
+            "group_generation": self._group_generation,
+        }
 
     def _dispatch(self, operation, payload):
         group = self.runtime
@@ -32,26 +47,48 @@ class ScheduledSimulatorLoop(SimulatorLoop):
                     self._bindings.pop(i)
             return {"released": True}
         if operation in {"group_prepare", "group_start"}:
+            if self._rebuild_error is not None:
+                raise SimulatorLoopError("stage rebuild failed; restart the simulator process")
             if not session_id:
                 raise ValueError("group operation requires a session owner")
             if self._group_owner is not None and self._group_owner != session_id:
                 raise ValueError("group lifecycle is owned by another session")
-            self._group_owner = session_id
             if operation == "group_prepare":
+                metadata = {name: payload.get(name) for name in (
+                    "episode_ids", "recording_directories", "active_envs",
+                )}
+                # Reject an early/invalid request without destroying current bindings.
+                group.validate_prepare(payload["seeds"], **metadata)
+                self._group_owner = session_id
                 self._bindings.clear()
-                result = group.prepare(
-                    payload["seeds"],
-                    episode_ids=payload.get("episode_ids"),
-                    recording_directories=payload.get("recording_directories"),
-                    active_envs=payload.get("active_envs"),
-                )
+                try:
+                    if self.rebuild_on_group and self._group_generation:
+                        self._rebuild_runtime()
+                        group = self.runtime
+                    self._group_generation += 1
+                    self._reset_attempts += 1
+                    if metadata["episode_ids"] is None:
+                        metadata["episode_ids"] = [None] * group.num_envs
+                    metadata["episode_ids"] = [value or f"group-{self._group_generation:06d}-env-{i}"
+                                               for i, value in enumerate(metadata["episode_ids"])]
+                    result = group.prepare(payload["seeds"], generation=self._group_generation, **metadata)
+                except Exception as exc:
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    self.runtime.started = False
+                    for context in self.runtime.contexts:
+                        context.gate.stop("group_prepare_failed", failed=True)
+                    raise
+                self._last_error = None
                 return result
+            self._group_owner = session_id
             if set(self._bindings) != set(group.active_envs):
                 raise ValueError("bind one session per active environment before group_start")
             return group.start()
         if operation == "health" and not group.contexts:
             result = {
-                "ready": True,
+                "ready": self._last_error is None,
+                "last_error": self._last_error,
+                "episode_lifecycle": self._episode_lifecycle(),
                 "loop_running": True,
                 "num_envs": group.num_envs,
                 "topology": "multi_physics_scene",
@@ -129,7 +166,7 @@ class ScheduledSimulatorLoop(SimulatorLoop):
                 gate=context.gate.state.value,
             )
             result["handoff_timeout_s"] = context.gate.handoff_timeout_s
-            result["ready"] = context.error is None and context.gate.reason != "handoff_timeout"
+            result["ready"] = self._last_error is None and context.error is None and context.gate.reason != "handoff_timeout"
             if getattr(group, "profile", None) is not None:
                 from async_benchmark.result_schema import profile_sha256
 
@@ -145,7 +182,7 @@ class ScheduledSimulatorLoop(SimulatorLoop):
         return result
 
     def _should_tick(self):
-        return self.runtime.started and any(
+        return self._rebuild_error is None and self.runtime.started and any(
             c.gate.state in {GateState.RUNNABLE, GateState.HANDOFF} for c in self.runtime.contexts
         )
 

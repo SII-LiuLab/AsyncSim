@@ -45,9 +45,11 @@ class ScheduledRoboDojoRuntime:
         self.prepared = False
         self.active_envs = tuple(range(self.num_envs))
 
-    def prepare(self, seeds, *, episode_ids=None, recording_directories=None, active_envs=None):
+    def validate_prepare(self, seeds, *, episode_ids=None, recording_directories=None, active_envs=None):
         if self._closed:
             raise RuntimeError("scheduled runtime is closed")
+        if any(c.runtime._prepared_tick is not None for c in self.contexts):
+            raise RuntimeError("all physics fetches must finish before a group reset")
         if self.started and any(c.gate.runnable or c.gate.pending is not None for c in self.contexts):
             raise RuntimeError("all environments must stop before a group reset")
         seeds = list(seeds)
@@ -64,6 +66,14 @@ class ScheduledRoboDojoRuntime:
         directories = list(recording_directories) if recording_directories is not None else [None] * self.num_envs
         if len(episode_ids) != self.num_envs or len(directories) != self.num_envs:
             raise ValueError("group member metadata length mismatch")
+        if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in episode_ids):
+            raise ValueError("episode IDs must be nonempty strings or None")
+        return seeds, episode_ids, directories, active
+
+    def prepare(self, seeds, *, episode_ids=None, recording_directories=None, active_envs=None, generation=None):
+        seeds, episode_ids, directories, active = self.validate_prepare(
+            seeds, episode_ids=episode_ids, recording_directories=recording_directories, active_envs=active_envs,
+        )
         for recorder in self.recorders:
             recorder.abort()
         for context in self.contexts:
@@ -86,6 +96,7 @@ class ScheduledRoboDojoRuntime:
             result.append(
                 {
                     **c.reset(
+                        generation=generation,
                         seed=seeds[c.env_index],
                         episode_id=episode_ids[c.env_index],
                         recording_directory=directories[c.env_index],
@@ -219,8 +230,26 @@ class ScheduledRoboDojoRuntime:
         if self._closed:
             return
         self._closed = True
+        self.started = self.prepared = False
+        first_error = None
         try:
             for c in self.contexts:
-                c.runtime.close()
+                c.gate.stop("group_closed")
+                try:
+                    c.runtime.close()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+            try:
+                self.env.close()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
         finally:
-            self.env.close()
+            # A retained old group must not retain stage-bound adapters or IK.
+            self.contexts.clear()
+            self.sensors.clear()
+            self.recorders.clear()
+            self.stepper = self.task = self.env = None
+        if first_error is not None:
+            raise first_error

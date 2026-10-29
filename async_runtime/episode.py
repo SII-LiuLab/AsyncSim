@@ -195,6 +195,22 @@ class AsyncEpisodeRuntime:
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
+        # Bound callbacks retain the old simulator, cameras and IK planners.
+        self._close_handlers.clear()
+        self._reset_handlers.clear()
+        self._producers.clear()
+        self._physics_handler = None
+        self._result_provider = None
+        self._command_handler = None
+        self._command_release = None
+        self._command_ready = None
+        self._command_progress = None
+        self._prepared_tick = None
+        for buffer in self._buffers.values():
+            buffer.reset()
+        for pending in self._pending_stream_packets.values():
+            pending.clear()
+        self.state = EpisodeState.FINISHED
         if first_error is not None:
             raise first_error
 
@@ -202,6 +218,8 @@ class AsyncEpisodeRuntime:
         self, seed: int | None = None, episode_id: str | None = None,
         recording_directory: str | None = None,
     ) -> EpisodeInfo:
+        if self._closed:
+            raise RuntimeError("cannot reset a closed runtime")
         self.state = EpisodeState.RESETTING
         self._prepared_tick = None
         self._deferred_clock = False

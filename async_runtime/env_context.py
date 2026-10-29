@@ -33,9 +33,12 @@ class EnvContext:
     def sim_ts(self) -> float:
         return self.runtime.clock.now()
 
-    def reset(self, **kwargs):
+    def reset(self, *, generation=None, **kwargs):
+        generation = self.generation + 1 if generation is None else generation
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation <= self.generation:
+            raise ValueError("generation must increase on reset")
         info = self.runtime.reset(**kwargs)
-        self.generation += 1
+        self.generation = generation
         self.physics_step_id = 0
         self.next_wall_tick = None
         self.error = None
