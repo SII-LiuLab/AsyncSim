@@ -13,6 +13,27 @@ from typing import Any
 from async_server.errors import UnstableLayoutError
 
 
+def _close_and_verify_stage(native_close: Any) -> None:
+    import omni.timeline
+    import omni.usd
+    from isaaclab.sim import SimulationContext
+
+    context = omni.usd.get_context()
+    previous = context.get_stage()
+    previous_id = None if previous is None else previous.GetRootLayer().identifier
+    native_close()
+    stage = context.get_stage()
+    stage_id = None if stage is None else stage.GetRootLayer().identifier
+    if stage_id is None or stage_id == previous_id:
+        raise RuntimeError("RoboDojo stage teardown incomplete: stage was not replaced")
+    if SimulationContext.instance() is not None:
+        raise RuntimeError("RoboDojo stage teardown incomplete: SimulationContext is still live")
+    if omni.timeline.get_timeline_interface().is_playing():
+        raise RuntimeError("RoboDojo stage teardown incomplete: timeline is still playing")
+    print(json.dumps({"event": "robodojo_stage_teardown_verified", "previous_stage": previous_id,
+                      "replacement_stage": stage_id}), flush=True)
+
+
 def _reuse_tiled_capture_on_soft_reset(capture: Any) -> None:
     """Keep official tiled products for unchanged cameras; restart after a hard reset."""
     if not hasattr(capture, "tiled_render_products"):
@@ -51,12 +72,15 @@ def build_robodojo_config(
     num_envs: int = 1,
     device_id: int = 0,
     eval_seed: int = 0,
+    topology: str = "single",
 ) -> Any:
     """按 RoboDojo 原始 eval 入口的顺序组装环境配置。"""
     task_name = _name(task_name, "task_name")
     env_cfg_type = _name(env_cfg_type, "env_cfg_type")
     num_envs = _positive_int(num_envs, "num_envs")
-    if num_envs != 1:
+    if topology not in {"single", "multi_physics_scene"}:
+        raise ValueError("unsupported simulator topology")
+    if num_envs != 1 and topology == "single":
         raise ValueError("AsyncSim supports only one environment per simulator")
     device_id = _non_negative_int(device_id, "device_id")
     eval_seed = _non_negative_int(eval_seed, "eval_seed")
@@ -105,10 +129,13 @@ def build_robodojo_config(
         force_add=True,
     )
     env_cfg.sim.seed = [0 for _ in range(num_envs)]
+    if topology == "multi_physics_scene":
+        env_cfg.sim.device = "cpu"
+        env_cfg.sim.use_fabric = False
     return env_cfg
 
 
-def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
+def create_async_robodojo_env(config: Any, app: Any, *, environment_mixin=None, **kwargs: Any) -> Any:
     """构造复用 RoboDojo task/reward/scene、但不连接策略 server 的环境。"""
     from env.global_configs import BENCHMARK
     from env.observation_manager.obs_manager import ObsManager
@@ -123,7 +150,9 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
     task_name, task_class = task_registry.load_task_class(task_name)
     config.eval_cfg["task_name"] = task_name
 
-    class AsyncRoboDojoEnv(task_class):
+    bases = (task_class,) if environment_mixin is None else (environment_mixin, task_class)
+
+    class AsyncRoboDojoEnv(*bases):
         def __init__(self, env_config: Any, simulation_app: Any, **env_kwargs: Any):
             super().__init__(env_config, simulation_app, **env_kwargs)
             self.eval_cfg = env_config.eval_cfg
@@ -181,7 +210,12 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
             success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(self)
             unstable = sorted(set(int(index) for index in unstable_envs if int(index) < self.num_envs))
             if not success or unstable or invalid:
-                raise UnStableError(f"saved scene is unstable; unstable_envs={unstable}, invalid_layout_envs={invalid}")
+                handler = getattr(self, "_handle_saved_layout_failure", None)
+                handled = callable(handler) and handler(
+                    success=success, unstable_envs=unstable, invalid_layout_envs=invalid,
+                )
+                if not handled:
+                    raise UnStableError(f"saved scene is unstable; unstable_envs={unstable}, invalid_layout_envs={invalid}")
             for _ in range(10):
                 self.render()
             for step_index in range(200):
@@ -331,7 +365,7 @@ def create_async_robodojo_env(config: Any, app: Any, **kwargs: Any) -> Any:
 
         def close(self) -> None:
             self.obs_manager.reset()
-            super().close()
+            _close_and_verify_stage(super().close)
 
     return AsyncRoboDojoEnv(config, app, **kwargs)
 

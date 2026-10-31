@@ -36,12 +36,24 @@ class AsyncSimServer:
 
     def disconnect(self, session_id: str) -> None:
         session = self.sessions.remove(session_id)
-        if session is None or session.closed:
+        if session is None:
+            return
+        if getattr(self.simulator, "supports_env_routing", False):
+            try:
+                self.simulator.call("session_disconnect", owner_session=session.session_id,
+                                    expected_generation=session.generation)
+            except (SimulatorLoopError, TimeoutError):
+                pass
+            session.close()
+            return
+        if session.closed:
             return
         if session.episode_id is not None:
             try:
                 self.simulator.call(
                     "safe_hold", expected_episode=session.episode_id,
+                    **({"env_index": session.env_index, "expected_generation": session.generation,
+                        "owner_session": session.session_id} if session.env_index is not None else {}),
                 )
             except (EpisodeMismatchError, SimulatorLoopError, TimeoutError):
                 pass
@@ -95,11 +107,58 @@ class AsyncSimServer:
     def _dispatch(self, session: ClientSession, request: Request) -> dict[str, Any]:
         payload = request.payload
         env_index = payload.get("env_index", 0)
-        if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index != 0:
+        scheduled = getattr(self.simulator, "supports_env_routing", False)
+        if (isinstance(env_index, bool) or not isinstance(env_index, int) or env_index < 0
+                or (not scheduled and env_index != 0)):
             raise ProtocolError("AsyncSim supports only env_index=0")
+        if scheduled and session.env_index is not None:
+            if "env_index" in payload and env_index != session.env_index:
+                raise ProtocolError("request cannot address a peer environment")
+            env_index = session.env_index
+            if request.op not in {"env_bind", "health", "group_prepare", "group_start"}:
+                generation = payload.get("generation")
+                if (isinstance(generation, bool) or generation != session.generation
+                        or payload.get("episode_id") != session.episode_id):
+                    raise EpisodeMismatchError("request identity does not match bound environment generation")
 
         def call(operation: str, **values: Any) -> Any:
-            return self.simulator.call(operation, **values)
+            routing = ({"env_index": env_index, "expected_generation": session.generation,
+                        "owner_session": session.session_id} if scheduled else {})
+            routing.update(values)
+            return self.simulator.call(operation, **routing)
+
+        group_ops = {"group_prepare", "group_start", "env_bind", "handoff_begin", "handoff_forwarded", "handoff_fail"}
+        if request.op in group_ops:
+            if not scheduled:
+                raise ProtocolError("operation requires multi_physics_scene capability")
+            if request.op == "group_prepare":
+                seeds = payload.get("seeds")
+                if not isinstance(seeds, (list, tuple)) or not seeds:
+                    raise ProtocolError("group_prepare requires a seed list")
+                seeds = [self._optional_seed(value) for value in seeds]
+                directories = payload.get("recording_directories")
+                if directories is not None:
+                    directories = [self._recording_directory(value) for value in directories]
+                return call("group_prepare", seeds=seeds, episode_ids=payload.get("episode_ids"),
+                            recording_directories=directories, active_envs=payload.get("active_envs"))
+            if request.op == "group_start":
+                return call("group_start")
+            if request.op == "env_bind":
+                result = call("env_bind", expected_episode=self._string(payload.get("episode_id"), "episode_id"),
+                              expected_generation=payload.get("generation"))
+                session.bind_episode(result["episode_id"])
+                session.env_index, session.generation = env_index, result["generation"]
+                return result
+            values = {"inference_request_id": self._string(payload.get("inference_request_id"), "inference_request_id"),
+                      "expected_episode": session.require_episode()}
+            if request.op == "handoff_begin" and "streams" in payload:
+                streams = self._streams(payload.get("streams"))
+                for stream in streams:
+                    session.require_subscription(stream)
+                values["streams"] = streams
+            if request.op == "handoff_fail":
+                values["reason"] = self._string(payload.get("reason"), "reason")
+            return call(request.op, **values)
 
         if request.op == "health":
             result = call("health")

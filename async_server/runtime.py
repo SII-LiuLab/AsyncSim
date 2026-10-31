@@ -35,6 +35,8 @@ class SimulatorLoop:
     """在单一 owner 线程中串行执行所有 runtime 和 simulator 调用。"""
 
     ACTIVE_STATES = frozenset({EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD})
+    RUNTIME_TYPE = AsyncEpisodeRuntime
+    supports_env_routing = False
 
     def __init__(
         self,
@@ -44,14 +46,14 @@ class SimulatorLoop:
         command_timeout_s: float = 10.0,
         rebuild_on_reset: bool = False,
     ):
-        if not isinstance(runtime, AsyncEpisodeRuntime) and not callable(runtime):
+        if not isinstance(runtime, self.RUNTIME_TYPE) and not callable(runtime):
             raise TypeError("runtime must be an AsyncEpisodeRuntime or a runtime factory")
         if tick_interval_s < 0.0:
             raise ValueError("tick_interval_s must be non-negative")
         if command_timeout_s <= 0.0:
             raise ValueError("command_timeout_s must be greater than zero")
-        self._runtime = runtime if isinstance(runtime, AsyncEpisodeRuntime) else None
-        self._runtime_factory = None if isinstance(runtime, AsyncEpisodeRuntime) else runtime
+        self._runtime = runtime if isinstance(runtime, self.RUNTIME_TYPE) else None
+        self._runtime_factory = None if isinstance(runtime, self.RUNTIME_TYPE) else runtime
         if not isinstance(rebuild_on_reset, bool):
             raise TypeError("rebuild_on_reset must be a boolean")
         if rebuild_on_reset and self._runtime_factory is None:
@@ -146,8 +148,8 @@ class SimulatorLoop:
                 if self._runtime_factory is None:
                     raise SimulatorLoopError("runtime factory is unavailable")
                 runtime = self._runtime_factory()
-                if not isinstance(runtime, AsyncEpisodeRuntime):
-                    raise TypeError("runtime factory must return AsyncEpisodeRuntime")
+                if not isinstance(runtime, self.RUNTIME_TYPE):
+                    raise TypeError(f"runtime factory must return {self.RUNTIME_TYPE.__name__}")
                 self._runtime = runtime
                 self._runtime_generation += 1
         except Exception as exc:
@@ -188,10 +190,10 @@ class SimulatorLoop:
             replacement = self._runtime_factory()
             if replacement is self._runtime:
                 raise RuntimeError("runtime factory reused the closed runtime")
-            if not isinstance(replacement, AsyncEpisodeRuntime):
+            if not isinstance(replacement, self.RUNTIME_TYPE):
                 raise TypeError("runtime factory must return AsyncEpisodeRuntime")
         except Exception as exc:
-            if isinstance(replacement, AsyncEpisodeRuntime) and replacement is not self._runtime:
+            if isinstance(replacement, self.RUNTIME_TYPE) and replacement is not self._runtime:
                 try:
                     replacement.close()
                 except Exception:
@@ -231,7 +233,9 @@ class SimulatorLoop:
         env_index = payload.pop("env_index", 0)
         if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index != 0:
             raise ValueError("single-environment runtime requires env_index=0")
-        runtime = self.runtime
+        return self._dispatch_episode(self.runtime, operation, payload)
+
+    def _dispatch_episode(self, runtime: AsyncEpisodeRuntime, operation: str, payload: dict[str, Any]) -> Any:
         last_error = self._last_error
         if operation == "health":
             episode = runtime.info().to_dict() if runtime.episode_id is not None else None
