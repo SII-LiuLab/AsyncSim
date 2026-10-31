@@ -186,7 +186,10 @@ class WebSocketTransportThread:
 
     def _run(self) -> None:
         try:
-            asyncio.run(self._serve())
+            # Kit patches asyncio.run() to stop its main loop. The network
+            # thread must own a separate loop without touching that wrapper.
+            with asyncio.Runner() as runner:
+                runner.run(self._serve())
         except BaseException as exc:
             self._error = exc
             self._ready.set()

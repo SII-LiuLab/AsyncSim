@@ -260,6 +260,20 @@ class ServerDispatchTests(unittest.TestCase):
 
 
 class ThreadedTransportTests(unittest.TestCase):
+    def test_network_thread_does_not_call_kits_global_asyncio_run(self) -> None:
+        simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
+        simulator.start()
+        transport = WebSocketTransportThread(
+            WebSocketTransport(AsyncSimServer(simulator), port=0), startup_timeout_s=2.0,
+        )
+        try:
+            with patch("asyncio.run", side_effect=AssertionError("Kit main loop must remain untouched")):
+                transport.start()
+                self.assertTrue(transport.running)
+                transport.close()
+        finally:
+            simulator.close()
+
     def test_transport_can_run_on_a_dedicated_network_thread(self) -> None:
         simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
         simulator.start()

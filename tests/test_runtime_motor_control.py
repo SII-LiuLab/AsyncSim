@@ -489,7 +489,13 @@ class CampaignClient:
 
     def connect(self): pass
     def subscribe(self, streams): pass
-    def close(self): self.episode.close()
+
+    def close(self):
+        # Client disconnect holds an episode; only the simulator owns teardown.
+        if self.episode_id is not None:
+            self.episode.safe_hold()
+        self.episode_id = None
+
     def metrics(self): return self.episode.metrics()
     def result(self): return self.episode.result()
 
@@ -561,6 +567,8 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 self.assertEqual(runtime.command_controller.planner.pid, processes[-1].pid)
                 runtime.close()
                 runtime.close()
+                self.assertIsNone(client.episode_id)
+                self.assertFalse(client.episode._closed)
                 self.assertIsNotNone(processes[-1].poll())
             self.assertEqual(len(processes), 2)
 

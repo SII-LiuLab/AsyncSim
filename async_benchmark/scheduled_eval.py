@@ -127,6 +127,21 @@ def new_attempt(seed_directory):
     raise RuntimeError("too many trial attempts")
 
 
+def skipped_attempt(seed_directory, *, config_digest, seed):
+    """跳过记录独立于评分产物，并按原配置和布局身份续跑。"""
+    for attempt in sorted(seed_directory.glob("attempt-*")):
+        marker = attempt / "_skipped.json"
+        if not marker.is_file():
+            continue
+        data = json.loads(marker.read_text())
+        if data.get("seed") != seed or data.get("scheduled_config_sha256") != config_digest:
+            raise ValueError(f"skip resume identity mismatch: {attempt}")
+        if data.get("reason") not in {"unstable_layout", "invalid_saved_layout"} or not data.get("layout_sha256"):
+            raise ValueError(f"invalid layout skip record: {attempt}")
+        return attempt
+    return None
+
+
 def prepare_scheduled_config(settings):
     from manimux.cli import load_config
 
@@ -148,16 +163,138 @@ def prepare_scheduled_config(settings):
     return config, profile
 
 
+def scheduled_config_digest(settings, config, profile):
+    return hashlib.sha256(json.dumps(
+        {"settings": settings, "manimux": config, "profile": profile.to_dict()}, sort_keys=True, default=str,
+    ).encode()).hexdigest()
+
+
+def _relocate_config(value, old, new):
+    if isinstance(value, (str, Path)):
+        return str(value).replace(str(old), str(new))
+    if isinstance(value, list):
+        return [_relocate_config(v, old, new) for v in value]
+    if isinstance(value, dict):
+        return {k: _relocate_config(v, old, new) for k, v in value.items()}
+    return value
+
+
+def _imported_attempts(settings, config, profile, *, document=None):
+    """核验不可变的旧产物，不改写其原始身份信息。"""
+    marker = Path(settings["output_directory"]) / "_resume.json"
+    if document is None:
+        if not marker.exists():
+            return {}, {}
+        document = json.loads(marker.read_text())
+    digest = scheduled_config_digest(settings, config, profile)
+    if document.get("schema_version") != 1 or document.get("target_config_sha256") != digest:
+        raise ValueError("import target configuration mismatch")
+    source = load_scheduled_config(document["source_config"])
+    source_config, source_profile = prepare_scheduled_config(source)
+    source_digest = scheduled_config_digest(source, source_config, source_profile)
+    if source_digest != document["source_config_sha256"]:
+        raise ValueError("import source configuration changed")
+    old, new = document["source_root"], document["target_root"]
+    translated = {
+        "settings": _relocate_config(source, old, new),
+        "manimux": _relocate_config(source_config, old, new),
+        "profile": _relocate_config(source_profile.to_dict(), old, new),
+    }
+    if hashlib.sha256(json.dumps(translated, sort_keys=True, default=str).encode()).hexdigest() != digest:
+        raise ValueError("import changes evaluation semantics beyond path relocation")
+    completed, skipped = {}, {}
+    for record in document["artifacts"]:
+        seed, kind = record["seed"], record["kind"]
+        if seed not in settings["seeds"] or seed in completed or seed in skipped:
+            raise ValueError("invalid or duplicate imported seed")
+        attempt = Path(record["attempt"]).resolve()
+        if attempt.parent != (Path(source["output_directory"]) / f"seed-{seed:06d}").resolve():
+            raise ValueError("imported attempt is outside its source seed directory")
+        required = ("_result.json", "_manifest.json", "_audit.json", "_async_metrics.json", "_profile.yml")
+        if kind == "skipped":
+            required = ("_skipped.json",)
+        elif kind != "completed":
+            raise ValueError("invalid imported artifact kind")
+        if set(record["hashes"]) != set(required):
+            raise ValueError("incomplete import artifact hashes")
+        for name, expected in record["hashes"].items():
+            if hashlib.sha256((attempt / name).read_bytes()).hexdigest() != expected:
+                raise ValueError(f"import artifact hash mismatch: {attempt / name}")
+        if kind == "completed":
+            metadata = json.loads((attempt / "_manifest.json").read_text())
+            if (metadata["seed"] != seed or metadata["task"] != config["run"]["task"]
+                    or metadata["policy"] != settings["policy"] or metadata["checkpoint"] != settings["checkpoint"]
+                    or metadata["profile_sha256"] != profile_sha256(profile)
+                    or metadata["metadata"]["scheduled_config_sha256"] != source_digest):
+                raise ValueError("imported result identity mismatch")
+            layout = metadata["metadata"].get("layout_sha256")
+            if json.loads((attempt / "_result.json").read_text()).get("termination_reason") not in {
+                "succeeded", "failed", "finished",
+            }:
+                raise ValueError("imported result is not terminal")
+            completed[seed] = str(attempt)
+        else:
+            metadata = json.loads((attempt / "_skipped.json").read_text())
+            if (metadata.get("seed") != seed or metadata.get("scheduled_config_sha256") != source_digest
+                    or metadata.get("scored") is not False
+                    or metadata.get("reason") not in {"unstable_layout", "invalid_saved_layout"}):
+                raise ValueError("imported skip identity mismatch")
+            layout = metadata.get("layout_sha256")
+            skipped[seed] = str(attempt)
+        if not layout or layout != record["layout_sha256"]:
+            raise ValueError("imported layout identity mismatch")
+    return completed, skipped
+
+
+def create_scheduled_resume_import(settings, *, source_config, source_root, target_root, layouts):
+    """停止旧写入进程后，创建绑定原始产物哈希的续跑引用。"""
+    config, profile = prepare_scheduled_config(settings)
+    source = load_scheduled_config(source_config)
+    status = scheduled_resume_status(source)
+    document = {
+        "schema_version": 1, "target_config_sha256": scheduled_config_digest(settings, config, profile),
+        "source_config": str(source_config), "source_config_sha256": status["config_sha256"],
+        "source_root": str(source_root), "target_root": str(target_root), "artifacts": [],
+    }
+    for kind in ("completed", "skipped"):
+        names = (("_result.json", "_manifest.json", "_audit.json", "_async_metrics.json", "_profile.yml")
+                 if kind == "completed" else ("_skipped.json",))
+        for seed, path in status[kind].items():
+            attempt = Path(path)
+            document["artifacts"].append({
+                "seed": seed, "kind": kind, "attempt": str(attempt), "layout_sha256": layouts[seed],
+                "hashes": {name: hashlib.sha256((attempt / name).read_bytes()).hexdigest() for name in names},
+            })
+    _imported_attempts(settings, config, profile, document=document)
+    return document
+
+
+def scheduled_resume_status(settings):
+    """在启动 GPU 服务前确认整段固定计划是否已有完整有效产物。"""
+    config, profile = prepare_scheduled_config(settings)
+    digest = scheduled_config_digest(settings, config, profile)
+    root = Path(settings["output_directory"])
+    completed, skipped = _imported_attempts(settings, config, profile)
+    for seed in settings["seeds"]:
+        if seed in completed or seed in skipped:
+            continue
+        directory = root / f"seed-{seed:06d}"
+        saved = completed_attempt(directory, config_digest=digest, seed=seed)
+        if saved is not None:
+            completed[seed] = str(saved)
+        elif (saved := skipped_attempt(directory, config_digest=digest, seed=seed)) is not None:
+            skipped[seed] = str(saved)
+    return {"completed": completed, "skipped": skipped, "config_sha256": digest,
+            "finished": len(completed) + len(skipped) == len(settings["seeds"])}
+
+
 def run_scheduled_eval(settings, *, executor_factory=ScheduledManiMuxExecutor):
     config, profile = prepare_scheduled_config(settings)
-    digest = hashlib.sha256(
-        json.dumps(
-            {"settings": settings, "manimux": config, "profile": profile.to_dict()}, sort_keys=True, default=str
-        ).encode()
-    ).hexdigest()
+    digest = scheduled_config_digest(settings, config, profile)
     root = Path(settings["output_directory"])
     root.mkdir(parents=True, exist_ok=True)
-    complete, errors = {}, {}
+    complete, skipped = _imported_attempts(settings, config, profile)
+    errors = {}
     n = settings["num_envs"]
     batch, timeouts = settings["batch"], settings["timeouts"]
     for group_index, offset in enumerate(range(0, len(settings["seeds"]), n)):
@@ -167,9 +304,11 @@ def run_scheduled_eval(settings, *, executor_factory=ScheduledManiMuxExecutor):
         active = []
         for i, seed in enumerate(real_seeds):
             seed_directory = root / f"seed-{seed:06d}"
-            saved = completed_attempt(seed_directory, config_digest=digest, seed=seed)
+            saved = complete.get(seed) or completed_attempt(seed_directory, config_digest=digest, seed=seed)
             if saved is not None:
                 complete[seed] = str(saved)
+            elif (saved_skip := skipped.get(seed) or skipped_attempt(seed_directory, config_digest=digest, seed=seed)) is not None:
+                skipped[seed] = str(saved_skip)
             else:
                 active.append(i)
                 directories[i] = str(new_attempt(seed_directory))
@@ -227,14 +366,24 @@ def run_scheduled_eval(settings, *, executor_factory=ScheduledManiMuxExecutor):
         except Exception as exc:
             runs = {i: {"error": f"{type(exc).__name__}: {exc}"} for i in active if seeds[i] not in complete}
         for i, run in runs.items():
-            if "error" in run:
+            if "skipped_layout" in run:
+                marker = {
+                    **run["skipped_layout"], "seed": seeds[i], "env_index": i,
+                    "scheduled_config_sha256": digest, "group_id": group_id,
+                    "layout_sha256": run["layout_sha256"], "scored": False,
+                }
+                if marker["reason"] not in {"unstable_layout", "invalid_saved_layout"}:
+                    raise ValueError("unknown layout skip reason")
+                Path(directories[i], "_skipped.json").write_text(json.dumps(marker, indent=2) + "\n")
+                skipped[seeds[i]] = directories[i]
+            elif "error" in run:
                 errors[seeds[i]] = run["error"]
                 Path(directories[i], "_error.json").write_text(json.dumps(run, indent=2) + "\n")
         for i in active:
-            if seeds[i] not in complete and seeds[i] not in errors:
+            if seeds[i] not in complete and seeds[i] not in errors and seeds[i] not in skipped:
                 errors[seeds[i]] = "trial finished without durable artifacts"
         # An incomplete stateful backend transaction must not be retried by
         # advancing automatically into a new group against the same service.
         if errors:
             break
-    return {"completed": complete, "errors": errors, "config_sha256": digest}
+    return {"completed": complete, "skipped": skipped, "errors": errors, "config_sha256": digest}

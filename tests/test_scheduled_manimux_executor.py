@@ -20,6 +20,7 @@ from async_benchmark.scheduled_manimux_executor import (
     EnvBinding,
     EnvBoundClient,
     ScheduledManiMuxExecutor,
+    _limit_cleanup_timeout,
     xpolicylab_connector_factory,
 )
 from async_benchmark.scheduled_robodojo_runtime import ScheduledRoboDojoRuntime
@@ -90,6 +91,19 @@ class FakeEvalGroup(ScheduledRoboDojoRuntime):
 
 
 class ScheduledExecutorTests(unittest.TestCase):
+    def test_cleanup_has_its_own_short_rpc_budget(self):
+        calls = []
+        wire = SimpleNamespace(timeout_s=900.0)
+        wire.request = lambda op, payload: calls.append((op, wire.timeout_s))
+        wire.close = lambda: calls.append(("transport_close", wire.timeout_s))
+        client = EnvBoundClient(wire, EnvBinding(3, "ep3", 2, 4))
+        client.close()
+        client.close()
+        self.assertEqual(calls, [("close", 5.0), ("transport_close", 5.0)])
+        wire.timeout_s = 0.5
+        _limit_cleanup_timeout(wire)
+        self.assertEqual(wire.timeout_s, 0.5)
+
     def test_bound_client_keeps_packet_identity_and_remaps_only_payload_slot(self):
         calls = []
 
@@ -120,11 +134,21 @@ class ScheduledExecutorTests(unittest.TestCase):
         self.assertEqual(calls[0][1]["env_index"], 3)
         self.assertEqual(calls[0][1]["generation"], 2)
 
-    def test_two_sessions_use_one_batch_service_and_step_during_inference(self):
+    def test_two_sessions_use_one_batch_service_and_step_during_inference(
+        self, terminal_before_handoff=False, group_factory=FakeEvalGroup, skipped_envs=(),
+    ):
         from websockets.sync.server import serve
 
         batches, physical_progress, errors = [], [], []
-        loop = ScheduledSimulatorLoop(FakeEvalGroup, tick_interval_s=0.002)
+        class HandoffRaceLoop(ScheduledSimulatorLoop):
+            def _dispatch(self, operation, payload):
+                if terminal_before_handoff and operation == "handoff_begin" and payload.get("env_index") == 0:
+                    context = self.runtime.contexts[0]
+                    context.runtime.mark_done(True)
+                    context.gate.stop("episode_finished")
+                return super()._dispatch(operation, payload)
+
+        loop = HandoffRaceLoop(group_factory, tick_interval_s=0.002)
         loop.start()
         transport = WebSocketTransportThread(WebSocketTransport(AsyncSimServer(loop), port=0))
         transport.start()
@@ -202,16 +226,72 @@ class ScheduledExecutorTests(unittest.TestCase):
         self.assertFalse(errors, errors)
         self.assertEqual(set(runs), {0, 1})
         self.assertTrue(all("error" not in run for run in runs.values()), runs)
+        for i in skipped_envs:
+            self.assertEqual(runs[i]["skipped_layout"], {"reason": "unstable_layout"})
+            self.assertTrue(all(i not in batch for batch in batches))
+        runs = {i: run for i, run in runs.items() if i not in skipped_envs}
+        if terminal_before_handoff:
+            completed = runs.pop(0)
+            self.assertEqual(completed["accepted_plans"], 0)
+            self.assertEqual(completed["asyncsim_result"]["state"], "succeeded")
+            events = completed["audit"]["manimux_events"]
+            self.assertTrue(any(e["kind"] == "episode_finished_before_inference" for e in events))
+            self.assertFalse(any(e["kind"] == "inference_submitted" for e in events))
+            self.assertTrue(all(0 not in batch for batch in batches))
+            self.assertEqual(loop.runtime.commands[0], [])
         self.assertTrue(
             all(run["accepted_plans"] >= 1 for run in runs.values()),
             {i: run["rejection_reasons"] for i, run in runs.items()},
         )
-        self.assertIn([0, 1], batches)
+        self.assertIn(set(runs), [set(batch) for batch in batches])
         self.assertTrue(any(all(values) for values in physical_progress), physical_progress)
-        for i in range(2):
+        for i in runs:
             self.assertTrue(
                 any(abs(command.groups["left_arm"][0] - (i + 0.1)) < 1e-6 for command in loop.runtime.commands[i])
             )
+
+    def test_terminal_handoff_race_collects_result_without_stopping_peer(self):
+        self.test_two_sessions_use_one_batch_service_and_step_during_inference(terminal_before_handoff=True)
+
+    def test_unstable_member_is_skipped_over_real_websocket_without_stopping_peer(self):
+        class PartialGroup(FakeEvalGroup):
+            def prepare(self, seeds, **kwargs):
+                result = super().prepare(seeds, **kwargs)
+                self.active_envs = (1,)
+                self.contexts[0].gate.stop("inactive_trial_slot")
+                result["environments"][0].update(
+                    active=False, skipped_layout={"reason": "unstable_layout"}, layout_sha256="layout4",
+                )
+                return result
+
+        self.test_two_sessions_use_one_batch_service_and_step_during_inference(
+            group_factory=PartialGroup, skipped_envs=(0,),
+        )
+
+    def test_all_unstable_members_return_without_starting_group(self):
+        from unittest.mock import patch
+
+        client = SimpleNamespace(
+            timeout_s=1.0, connect=lambda: None, close=lambda: None,
+            health=lambda: {"topology": "multi_physics_scene", "num_envs": 2, "handoff_timeout_s": 10.0},
+        )
+
+        def request(operation, payload):
+            self.assertEqual(operation, "group_prepare")
+            return {"environments": [
+                {"env_index": i, "active": False, "layout_sha256": f"layout{i}",
+                 "skipped_layout": {"reason": "unstable_layout"}} for i in range(2)
+            ]}
+
+        client.request = request
+        connector = SimpleNamespace(start=lambda **kw: None, close=lambda **kw: None, capabilities={})
+        config = {"run": {"simulation_time_timeline": True}}
+        executor = ScheduledManiMuxExecutor(config, endpoint="unused", connector_factory=lambda: connector)
+        with patch("manimux.embodiments.asyncsim.AsyncSimClient", return_value=client), \
+                patch("manimux.runtime.asyncsim.AsyncSimRuntime"):
+            result = executor.run_group([4, 9])
+        self.assertEqual(set(result), {0, 1})
+        self.assertTrue(all("skipped_layout" in run for run in result.values()))
 
 
 if __name__ == "__main__":

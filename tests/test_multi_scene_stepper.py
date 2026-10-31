@@ -5,8 +5,10 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 import io
 from pathlib import Path
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from async_runtime.adapters.native_eef import NativeJointActionAdapter
 from async_runtime.adapters.physics_scene_adapter import PhysicsSceneAdapter
@@ -29,6 +31,43 @@ def contexts(n=2):
 
 
 class SceneStepperTests(unittest.TestCase):
+    def test_native_render_fence_freezes_timeline_and_restores_it_on_error(self):
+        from async_runtime.adapters.scheduled_env import ScheduledRoboDojoMixin
+
+        for fail in (False, True):
+            calls, auto = [], [True]
+            timeline = SimpleNamespace(
+                is_auto_updating=lambda: auto[0],
+                set_auto_update=lambda value: auto.__setitem__(0, value),
+            )
+            timeline_module = ModuleType("omni.timeline")
+            timeline_module.get_timeline_interface = lambda: timeline
+            omni = ModuleType("omni")
+            omni.timeline = timeline_module
+            sync = ModuleType("env.camera_manager.capture.render_sync")
+            sync.zero_delay_active = lambda: True
+
+            def render():
+                self.assertFalse(auto[0])
+                calls.append("render")
+                if fail:
+                    raise RuntimeError("renderer failed")
+
+            env = SimpleNamespace(
+                scene_physics=SimpleNamespace(assert_disabled=lambda: calls.append("disabled")),
+                _scheduled_backend=SimpleNamespace(sim=SimpleNamespace(render=render)),
+            )
+            modules = {name: ModuleType(name) for name in ("env", "env.camera_manager", "env.camera_manager.capture")}
+            modules.update({"omni": omni, "omni.timeline": timeline_module, sync.__name__: sync})
+            with self.subTest(fail=fail), patch.dict(sys.modules, modules):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "renderer failed"):
+                        ScheduledRoboDojoMixin._render_without_physics(env)
+                else:
+                    ScheduledRoboDojoMixin._render_without_physics(env)
+            self.assertEqual(calls, ["disabled", "render"])
+            self.assertTrue(auto[0])
+
     def stepper(self, ctx=None, **kwargs):
         from async_runtime.multi_scene_stepper import MultiSceneStepper
 

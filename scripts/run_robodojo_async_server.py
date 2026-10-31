@@ -29,7 +29,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
     parser.add_argument("--topology", choices=("single", "multi_physics_scene"), default="single")
     parser.add_argument("--num-envs", type=int, default=1)
-    parser.add_argument("--scene-dynamics", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--scene-dynamics", choices=("cpu", "gpu"), default="gpu")
     parser.add_argument("--handoff-timeout", type=float, default=10.0)
     parser.add_argument("--control-chain", choices=("joint", "motor", "native_joint", "native_eef"), default="joint",
                         help="motor applies physical targets already planned by the client")

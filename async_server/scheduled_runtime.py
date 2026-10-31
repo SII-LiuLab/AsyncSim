@@ -167,6 +167,7 @@ class ScheduledSimulatorLoop(SimulatorLoop):
             )
             result["handoff_timeout_s"] = context.gate.handoff_timeout_s
             result["ready"] = self._last_error is None and context.error is None and context.gate.reason != "handoff_timeout"
+            result["last_error"] = context.error or self._last_error
             if getattr(group, "profile", None) is not None:
                 from async_benchmark.result_schema import profile_sha256
 

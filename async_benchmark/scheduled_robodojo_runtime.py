@@ -82,6 +82,7 @@ class ScheduledRoboDojoRuntime:
         self.started = False
         self.prepared = False
         self.env.scheduled_initializing = True
+        self.env.scheduled_layout_rejections = {}
         paths = [Path(self.env.seed_manager.seed_info[seed]["scene_layout"]) for seed in seeds]
         self.layout_hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
         self.task.reset(seed=seeds)
@@ -90,7 +91,8 @@ class ScheduledRoboDojoRuntime:
         self.env.initialize_scene_state(seeds)
         if not self.contexts:
             self._build_contexts()
-        self.active_envs = active
+        rejected = self.env.scheduled_layout_rejections
+        self.active_envs = tuple(i for i in active if i not in rejected)
         result = []
         for c, recorder in zip(self.contexts, self.recorders):
             result.append(
@@ -105,9 +107,11 @@ class ScheduledRoboDojoRuntime:
                     "generation": c.generation,
                 }
             )
-            result[-1]["active"] = c.env_index in active
             result[-1]["layout_sha256"] = self.layout_hashes[c.env_index]
-            if c.env_index in active:
+            result[-1]["active"] = c.env_index in self.active_envs
+            if c.env_index in active and c.env_index in rejected:
+                result[-1]["skipped_layout"] = dict(rejected[c.env_index])
+            if c.env_index in self.active_envs:
                 recorder.start(directories[c.env_index])
             else:
                 c.gate.stop("inactive_trial_slot")
@@ -175,7 +179,12 @@ class ScheduledRoboDojoRuntime:
                     on_control_step=control_complete,
                     control_dt_s=_control_period(env, runtime.physics_dt),
                 )
-                sensors.stream_extractors["proprio.canonical_joint_state"] = actions.state_payload
+                if self.control_chain == "native_joint":
+                    sensors.stream_extractors["proprio.canonical_joint_state"] = actions.state_payload
+                else:
+                    if "proprio.canonical_eef_state" not in profile.streams:
+                        raise ValueError("native EEF requires proprio.canonical_eef_state")
+                    sensors.stream_extractors["proprio.canonical_eef_state"] = actions.state_payload
             actions.bind(runtime)
             runtime.set_physics_handler(None)
             runtime.add_reset_handler(sensors.reset)
@@ -222,6 +231,7 @@ class ScheduledRoboDojoRuntime:
         )
         if hasattr(self.contexts[i].action_adapter, "audit"):
             result["native_control_audit"] = self.contexts[i].action_adapter.audit()
+            result["execution_contract"] = result["native_control_audit"]
         if status.done[i]:
             result["videos"] = self.recorders[i].finish(status.success[i])
         return result

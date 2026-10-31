@@ -20,6 +20,11 @@ class EnvBinding:
     seed: int
 
 
+def _limit_cleanup_timeout(client):
+    """Do not reuse a long initialization budget for best-effort close RPCs."""
+    client.timeout_s = min(client.timeout_s, 5.0)
+
+
 class EnvBoundClient:
     """Keep real routing in envelopes and give existing robot/sensors slot zero."""
 
@@ -56,6 +61,8 @@ class EnvBoundClient:
 
     def read_snapshot(self, streams):
         snapshot = self.request("read_snapshot", {"streams": streams})
+        if snapshot["episode_id"] != self.binding.episode_id:
+            raise ValueError("snapshot belongs to another environment episode")
         for entry in snapshot["packets"].values():
             packet = entry["packet"]
             if packet is not None:
@@ -82,6 +89,7 @@ class EnvBoundClient:
     def close(self):
         if not self._closed:
             self._closed = True
+            _limit_cleanup_timeout(self.client)
             try:
                 self.request("close")
             finally:
@@ -232,15 +240,22 @@ class ScheduledManiMuxExecutor:
             if len(members) != len(seeds):
                 raise ValueError("fixed group size does not match prepared environments")
             for member in members:
+                i = member["env_index"]
+                if member.get("skipped_layout") is not None:
+                    if member.get("active", True):
+                        raise ValueError("a rejected layout cannot be active")
+                    results[i] = {"skipped_layout": dict(member["skipped_layout"]),
+                                  "layout_sha256": member["layout_sha256"], "env_index": i}
                 if not member.get("active", True):
                     continue
-                i = member["env_index"]
                 binding = EnvBinding(i, member["episode_id"], member["generation"], seeds[i])
                 client = EnvBoundClient(AsyncSimClient(self.endpoint, timeout_s=self.request_timeout_s), binding)
                 clients[i] = client
                 handles.append(
                     SimpleNamespace(env_index=i, gate=RemoteHandoffGate(client, timeout_s=self.handoff_timeout_s))
                 )
+            if not handles:
+                return results
             scheduler = EnvRequestScheduler(handles, max_batch_size=self.max_batch_size, max_wait_s=self.max_wait_s)
             for handle in handles:
                 i = handle.env_index
@@ -303,6 +318,9 @@ class ScheduledManiMuxExecutor:
                 time.sleep(0.001)
             return results
         finally:
+            _limit_cleanup_timeout(coordinator)
+            for client in clients.values():
+                _limit_cleanup_timeout(client.client)
             with ExitStack() as cleanup:
                 cleanup.callback(connector.close, timeout_s=self.request_timeout_s)
                 cleanup.callback(coordinator.close)
