@@ -46,6 +46,30 @@ class ScheduledSimulatorLoop(SimulatorLoop):
                         group.contexts[i].gate.stop("session_disconnected")
                     self._bindings.pop(i)
             return {"released": True}
+        if operation in {"group_handoff_dispatch", "group_handoff_forwarded"}:
+            if not session_id or session_id != self._group_owner:
+                raise ValueError("group handoff requires the group owner")
+            members = payload.get("members")
+            if not isinstance(members, list) or not members or len(members) > group.num_envs:
+                raise ValueError("group handoff requires a bounded member list")
+            identities = [RequestIdentity(**member) for member in members]
+            if len({i.env_index for i in identities}) != len(identities):
+                raise ValueError("duplicate group handoff environment")
+            for identity in identities:
+                if identity.env_index not in self._bindings:
+                    raise ValueError("group handoff environment is not bound")
+                if not group.contexts[identity.env_index].gate.matches(identity):
+                    raise EpisodeMismatchError("group handoff belongs to a previous episode/generation")
+            now = group.stepper.wall_clock()
+            received = now if self._command_received_wall is None else self._command_received_wall
+            accepted = []
+            for identity in identities:
+                gate = group.contexts[identity.env_index].gate
+                if operation == "group_handoff_dispatch":
+                    accepted.append(gate.dispatch(identity, now))
+                else:
+                    accepted.append(not gate.queued and gate.forwarded(identity, received))
+            return {"accepted": accepted}
         if operation in {"group_prepare", "group_start"}:
             if self._rebuild_error is not None:
                 raise SimulatorLoopError("stage rebuild failed; restart the simulator process")
@@ -143,10 +167,11 @@ class ScheduledSimulatorLoop(SimulatorLoop):
                         raise RuntimeError("handoff requires visible observations")
                 else:
                     snapshot = None
-                context.gate.begin(identity, now)
+                context.gate.begin(identity, now, queue_timeout_s=payload.get("queue_timeout_s"))
                 return {"queued": True, "forwarded": False, "snapshot": snapshot}
             if operation == "handoff_forwarded":
-                return {"resumed": context.gate.forwarded(identity, now)}
+                received = now if self._command_received_wall is None else self._command_received_wall
+                return {"resumed": context.gate.forwarded(identity, received)}
             if operation == "handoff_fail":
                 return {"failed": context.gate.fail(identity, payload["reason"])}
             raise ValueError("unknown handoff operation")
@@ -166,8 +191,12 @@ class ScheduledSimulatorLoop(SimulatorLoop):
                 gate=context.gate.state.value,
             )
             result["handoff_timeout_s"] = context.gate.handoff_timeout_s
+            result["handoff"] = {"phase": "queued" if context.gate.queued else context.gate.state.value,
+                                 "deadline_wall": context.gate.deadline, "reason": context.gate.reason}
             result["ready"] = self._last_error is None and context.error is None and context.gate.reason != "handoff_timeout"
-            result["last_error"] = context.error or self._last_error
+            gate_error = context.gate.reason if context.gate.state == GateState.FAILED else None
+            result["ready"] = result["ready"] and gate_error is None
+            result["last_error"] = context.error or gate_error or self._last_error
             if getattr(group, "profile", None) is not None:
                 from async_benchmark.result_schema import profile_sha256
 

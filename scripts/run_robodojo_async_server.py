@@ -40,6 +40,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--tick-interval", type=float, default=0.0)
     parser.add_argument("--startup-timeout", type=float, default=900.0)
+    parser.add_argument("--clutter-env-limit", type=int,
+                        help="Override the native parallel environment cap for randomized tasks")
     parser.add_argument(
         "--recording-root", type=Path, default=PROJECT_ROOT / "async_eval_result",
         help="allow per-eval video output only beneath this directory",
@@ -76,6 +78,7 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                 device_id=args.device_id,
                 eval_seed=args.eval_seed,
                 topology=args.topology,
+                clutter_env_limit=args.clutter_env_limit,
             )
             if args.control_chain in {"motor", "native_joint"}:
                 for robot in config.robot.robots:

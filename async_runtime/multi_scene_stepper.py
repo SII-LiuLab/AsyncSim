@@ -42,10 +42,12 @@ class MultiSceneStepper:
         packets = {}
         order = self.contexts[self._cursor :] + self.contexts[: self._cursor]
         self._cursor = (self._cursor + 1) % len(self.contexts)
+        # Service ACKs received during a slow peer tick before expiring them.
+        timeout_now = self.wall_clock()
         for context in order:
             now = self.wall_clock()
             gate = context.gate
-            gate.check_timeout(now)
+            gate.check_timeout(timeout_now)
             if not gate.runnable or context.runtime.state not in {
                 EpisodeState.READY,
                 EpisodeState.RUNNING,

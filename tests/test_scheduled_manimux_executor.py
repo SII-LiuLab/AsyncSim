@@ -33,14 +33,14 @@ from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
 
 class FakeEvalGroup(ScheduledRoboDojoRuntime):
-    def __init__(self):
-        self.num_envs = 2
+    def __init__(self, num_envs=2):
+        self.num_envs = num_envs
         self._closed = False
         self.contexts = []
         self.started = self.prepared = False
-        self.active_envs = (0, 1)
-        self.commands = [[], []]
-        for i in range(2):
+        self.active_envs = tuple(range(num_envs))
+        self.commands = [[] for _ in range(num_envs)]
+        for i in range(num_envs):
             runtime = AsyncEpisodeRuntime()
             runtime.register_stream(
                 "proprio.joint_state",
@@ -71,7 +71,7 @@ class FakeEvalGroup(ScheduledRoboDojoRuntime):
 
     def prepare(self, seeds, **kwargs):
         self.started = False
-        self.active_envs = kwargs.get("active_envs") or (0, 1)
+        self.active_envs = kwargs.get("active_envs") or tuple(range(self.num_envs))
         members = []
         for context in self.contexts:
             i = context.env_index
@@ -136,19 +136,29 @@ class ScheduledExecutorTests(unittest.TestCase):
 
     def test_two_sessions_use_one_batch_service_and_step_during_inference(
         self, terminal_before_handoff=False, group_factory=FakeEvalGroup, skipped_envs=(),
+        slow_peer=False, slow_poll=False, num_envs=2,
     ):
         from websockets.sync.server import serve
 
         batches, physical_progress, errors = [], [], []
         class HandoffRaceLoop(ScheduledSimulatorLoop):
             def _dispatch(self, operation, payload):
+                if slow_peer and operation == "handoff_begin" and payload.get("env_index") == 1:
+                    time.sleep(0.7)
                 if terminal_before_handoff and operation == "handoff_begin" and payload.get("env_index") == 0:
                     context = self.runtime.contexts[0]
                     context.runtime.mark_done(True)
                     context.gate.stop("episode_finished")
                 return super()._dispatch(operation, payload)
 
-        loop = HandoffRaceLoop(group_factory, tick_interval_s=0.002)
+        handoff_timeout = 0.4 if slow_peer or slow_poll else 10.0
+        def make_group():
+            group = group_factory()
+            group.handoff_timeout_s = handoff_timeout
+            for context in group.contexts:
+                context.gate.handoff_timeout_s = handoff_timeout
+            return group
+        loop = HandoffRaceLoop(make_group, tick_interval_s=0.002)
         loop.start()
         transport = WebSocketTransportThread(WebSocketTransport(AsyncSimServer(loop), port=0))
         transport.start()
@@ -208,27 +218,42 @@ class ScheduledExecutorTests(unittest.TestCase):
             }
             config["policy"]["timeout_s"] = 2.0
             factory = xpolicylab_connector_factory(config["policy"], "test-group")
+            if slow_poll:
+                original_factory = factory
+                def factory():
+                    connector = original_factory()
+                    original_poll = connector.poll
+                    delayed = False
+                    def poll():
+                        nonlocal delayed
+                        if not delayed and not connector._events.empty():
+                            delayed = True
+                            time.sleep(0.7)
+                        return original_poll()
+                    connector.poll = poll
+                    return connector
             executor = ScheduledManiMuxExecutor(
                 config,
                 endpoint=transport.uri,
                 connector_factory=factory,
-                max_batch_size=2,
+                max_batch_size=num_envs,
                 max_wait_s=0.01,
                 request_timeout_s=5.0,
+                handoff_timeout_s=handoff_timeout,
             )
             try:
-                runs = executor.run_group([4, 5], timeout_s=5.0)
+                runs = executor.run_group(list(range(4, 4 + num_envs)), timeout_s=5.0)
             finally:
                 backend.shutdown()
                 thread.join(2.0)
                 transport.close()
                 loop.close()
         self.assertFalse(errors, errors)
-        self.assertEqual(set(runs), {0, 1})
+        self.assertEqual(set(runs), set(range(num_envs)))
         self.assertTrue(all("error" not in run for run in runs.values()), runs)
         for i in skipped_envs:
             self.assertEqual(runs[i]["skipped_layout"], {"reason": "unstable_layout"})
-            self.assertTrue(all(i not in batch for batch in batches))
+            self.assertEqual(loop.runtime.commands[i], [])
         runs = {i: run for i, run in runs.items() if i not in skipped_envs}
         if terminal_before_handoff:
             completed = runs.pop(0)
@@ -239,16 +264,32 @@ class ScheduledExecutorTests(unittest.TestCase):
             self.assertFalse(any(e["kind"] == "inference_submitted" for e in events))
             self.assertTrue(all(0 not in batch for batch in batches))
             self.assertEqual(loop.runtime.commands[0], [])
+        self.assertIn(set(runs), [set(batch) for batch in batches])
+        self.assertTrue(any(all(values) for values in physical_progress), physical_progress)
+        if slow_poll:
+            # This short asynchronous episode can finish before the driver
+            # consumes its result. Its ACK must still release physics in time.
+            self.assertTrue(all(run["asyncsim_result"]["state"] == "succeeded" for run in runs.values()))
+            return
         self.assertTrue(
             all(run["accepted_plans"] >= 1 for run in runs.values()),
             {i: run["rejection_reasons"] for i, run in runs.items()},
         )
-        self.assertIn(set(runs), [set(batch) for batch in batches])
-        self.assertTrue(any(all(values) for values in physical_progress), physical_progress)
         for i in runs:
             self.assertTrue(
                 any(abs(command.groups["left_arm"][0] - (i + 0.1)) < 1e-6 for command in loop.runtime.commands[i])
             )
+
+    def test_slow_peer_does_not_spend_another_envs_send_timeout(self):
+        self.test_two_sessions_use_one_batch_service_and_step_during_inference(slow_peer=True)
+
+    def test_forwarding_does_not_wait_for_driver_event_poll(self):
+        self.test_two_sessions_use_one_batch_service_and_step_during_inference(slow_poll=True)
+
+    def test_three_environment_group_uses_one_backend(self):
+        self.test_two_sessions_use_one_batch_service_and_step_during_inference(
+            group_factory=lambda: FakeEvalGroup(3), num_envs=3,
+        )
 
     def test_terminal_handoff_race_collects_result_without_stopping_peer(self):
         self.test_two_sessions_use_one_batch_service_and_step_during_inference(terminal_before_handoff=True)

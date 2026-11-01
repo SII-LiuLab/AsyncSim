@@ -29,6 +29,7 @@ class _Command:
     operation: str
     payload: dict[str, Any]
     result: Queue[tuple[bool, Any]] = field(default_factory=lambda: Queue(maxsize=1))
+    received_wall: float = field(default_factory=time.monotonic)
 
 
 class SimulatorLoop:
@@ -71,6 +72,7 @@ class SimulatorLoop:
         self._startup_error: Exception | None = None
         self._last_error: str | None = None
         self._auto_tick = True
+        self._command_received_wall = None
 
     @property
     def running(self) -> bool:
@@ -222,12 +224,16 @@ class SimulatorLoop:
         return processed
 
     def _execute(self, command: _Command) -> None:
+        previous = self._command_received_wall
+        self._command_received_wall = command.received_wall
         try:
             result = self._dispatch(command.operation, command.payload)
         except Exception as exc:
             command.result.put((False, exc))
         else:
             command.result.put((True, result))
+        finally:
+            self._command_received_wall = previous
 
     def _dispatch(self, operation: str, payload: dict[str, Any]) -> Any:
         env_index = payload.pop("env_index", 0)

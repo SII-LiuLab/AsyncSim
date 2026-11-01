@@ -127,7 +127,8 @@ class AsyncSimServer:
             routing.update(values)
             return self.simulator.call(operation, **routing)
 
-        group_ops = {"group_prepare", "group_start", "env_bind", "handoff_begin", "handoff_forwarded", "handoff_fail"}
+        group_ops = {"group_prepare", "group_start", "env_bind", "handoff_begin", "handoff_forwarded", "handoff_fail",
+                     "group_handoff_dispatch", "group_handoff_forwarded"}
         if request.op in group_ops:
             if not scheduled:
                 raise ProtocolError("operation requires multi_physics_scene capability")
@@ -143,6 +144,8 @@ class AsyncSimServer:
                             recording_directories=directories, active_envs=payload.get("active_envs"))
             if request.op == "group_start":
                 return call("group_start")
+            if request.op in {"group_handoff_dispatch", "group_handoff_forwarded"}:
+                return call(request.op, members=payload.get("members"))
             if request.op == "env_bind":
                 result = call("env_bind", expected_episode=self._string(payload.get("episode_id"), "episode_id"),
                               expected_generation=payload.get("generation"))
@@ -151,6 +154,8 @@ class AsyncSimServer:
                 return result
             values = {"inference_request_id": self._string(payload.get("inference_request_id"), "inference_request_id"),
                       "expected_episode": session.require_episode()}
+            if request.op == "handoff_begin":
+                values["queue_timeout_s"] = payload.get("queue_timeout_s")
             if request.op == "handoff_begin" and "streams" in payload:
                 streams = self._streams(payload.get("streams"))
                 for stream in streams:

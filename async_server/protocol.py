@@ -22,6 +22,8 @@ OPERATIONS = frozenset(
         "close",
         "group_prepare",
         "group_start",
+        "group_handoff_dispatch",
+        "group_handoff_forwarded",
         "env_bind",
         "handoff_begin",
         "handoff_forwarded",

@@ -179,37 +179,99 @@ def _relocate_config(value, old, new):
     return value
 
 
-def _imported_attempts(settings, config, profile, *, document=None):
+def _resume_translation(source, source_config, source_profile, settings, document):
+    translated = {"settings": deepcopy(source), "manimux": deepcopy(source_config),
+                  "profile": source_profile.to_dict()}
+    if document["schema_version"] == 1:
+        mappings = [{"source": document["source_root"], "target": document["target_root"]}]
+    else:
+        mappings = document["relocations"]
+        allowed = {str(Path(document["source_root"]).resolve()),
+                   str(Path(source["experiment"]).parent.resolve()),
+                   str(Path(source["output_directory"]).resolve())}
+        if not isinstance(mappings, list) or len({m["source"] for m in mappings}) != len(mappings):
+            raise ValueError("invalid resume path mappings")
+        for mapping in mappings:
+            if set(mapping) != {"source", "target"} or mapping["source"] not in allowed:
+                raise ValueError("resume mapping is outside the source configuration")
+            if not Path(mapping["target"]).resolve().is_relative_to(Path(document["target_root"]).resolve()):
+                raise ValueError("resume mapping is outside the target root")
+    for mapping in sorted(mappings, key=lambda m: len(m["source"]), reverse=True):
+        translated = _relocate_config(translated, mapping["source"], mapping["target"])
+    change = document.get("concurrency_change")
+    if change is not None:
+        if (document["schema_version"] != 2 or set(change) != {"from", "to", "reason"}
+                or not isinstance(change["reason"], str) or not change["reason"].strip()):
+            raise ValueError("concurrency migration requires an explicit reason")
+        old, new = change["from"], change["to"]
+        if (type(old) is not int or type(new) is not int or not 2 <= new < old
+                or source["num_envs"] != old or settings["num_envs"] != new):
+            raise ValueError("invalid concurrency reduction")
+        translated["settings"]["num_envs"] = new
+        for key in ("max_size", "capacity"):
+            if translated["settings"]["batch"][key] != old:
+                raise ValueError("concurrency migration cannot change an independent batch policy")
+            translated["settings"]["batch"][key] = new
+        devices = translated["settings"].get("ik_devices")
+        if devices is not None:
+            if len(devices) != old or len(set(devices)) != 1:
+                raise ValueError("concurrency migration cannot remap IK devices")
+            translated["settings"]["ik_devices"] = devices[:new]
+        server = translated["manimux"].get("policy_server")
+        if isinstance(server, dict):
+            if "num_envs" in server:
+                if server["num_envs"] != old:
+                    raise ValueError("policy server concurrency does not match")
+                server["num_envs"] = new
+            if "warmup_batch_sizes" in server:
+                if server["warmup_batch_sizes"] != list(range(1, old + 1)):
+                    raise ValueError("unexpected warmup batch sizes")
+                server["warmup_batch_sizes"] = list(range(1, new + 1))
+    return translated
+
+
+def _imported_attempts(settings, config, profile, *, document=None, ancestry=()):
     """核验不可变的旧产物，不改写其原始身份信息。"""
     marker = Path(settings["output_directory"]) / "_resume.json"
+    marker_key = str(marker.resolve())
+    if marker_key in ancestry:
+        raise ValueError("cyclic resume imports")
     if document is None:
         if not marker.exists():
             return {}, {}
         document = json.loads(marker.read_text())
     digest = scheduled_config_digest(settings, config, profile)
-    if document.get("schema_version") != 1 or document.get("target_config_sha256") != digest:
+    if document.get("schema_version") not in {1, 2} or document.get("target_config_sha256") != digest:
         raise ValueError("import target configuration mismatch")
     source = load_scheduled_config(document["source_config"])
     source_config, source_profile = prepare_scheduled_config(source)
     source_digest = scheduled_config_digest(source, source_config, source_profile)
     if source_digest != document["source_config_sha256"]:
         raise ValueError("import source configuration changed")
-    old, new = document["source_root"], document["target_root"]
-    translated = {
-        "settings": _relocate_config(source, old, new),
-        "manimux": _relocate_config(source_config, old, new),
-        "profile": _relocate_config(source_profile.to_dict(), old, new),
-    }
+    if document["schema_version"] == 2 and (
+        document["source_num_envs"] != source["num_envs"] or document["target_num_envs"] != settings["num_envs"]
+    ):
+        raise ValueError("import concurrency metadata mismatch")
+    translated = _resume_translation(source, source_config, source_profile, settings, document)
     if hashlib.sha256(json.dumps(translated, sort_keys=True, default=str).encode()).hexdigest() != digest:
         raise ValueError("import changes evaluation semantics beyond path relocation")
+    source_status = None
+    if document["schema_version"] == 2:
+        # Validate the complete provenance chain before accepting a relocated
+        # reference. Its original manifest/config identity is never rewritten.
+        source_status = scheduled_resume_status(source, _resume_ancestry=(*ancestry, marker_key))
     completed, skipped = {}, {}
     for record in document["artifacts"]:
         seed, kind = record["seed"], record["kind"]
         if seed not in settings["seeds"] or seed in completed or seed in skipped:
             raise ValueError("invalid or duplicate imported seed")
         attempt = Path(record["attempt"]).resolve()
-        if attempt.parent != (Path(source["output_directory"]) / f"seed-{seed:06d}").resolve():
-            raise ValueError("imported attempt is outside its source seed directory")
+        if source_status is None:
+            if attempt.parent != (Path(source["output_directory"]) / f"seed-{seed:06d}").resolve():
+                raise ValueError("imported attempt is outside its source seed directory")
+        elif (kind not in {"completed", "skipped"}
+              or source_status[kind].get(seed) != str(attempt)):
+            raise ValueError("imported attempt is not a validated source completion")
         required = ("_result.json", "_manifest.json", "_audit.json", "_async_metrics.json", "_profile.yml")
         if kind == "skipped":
             required = ("_skipped.json",)
@@ -225,7 +287,7 @@ def _imported_attempts(settings, config, profile, *, document=None):
             if (metadata["seed"] != seed or metadata["task"] != config["run"]["task"]
                     or metadata["policy"] != settings["policy"] or metadata["checkpoint"] != settings["checkpoint"]
                     or metadata["profile_sha256"] != profile_sha256(profile)
-                    or metadata["metadata"]["scheduled_config_sha256"] != source_digest):
+                    or (source_status is None and metadata["metadata"]["scheduled_config_sha256"] != source_digest)):
                 raise ValueError("imported result identity mismatch")
             layout = metadata["metadata"].get("layout_sha256")
             if json.loads((attempt / "_result.json").read_text()).get("termination_reason") not in {
@@ -235,7 +297,8 @@ def _imported_attempts(settings, config, profile, *, document=None):
             completed[seed] = str(attempt)
         else:
             metadata = json.loads((attempt / "_skipped.json").read_text())
-            if (metadata.get("seed") != seed or metadata.get("scheduled_config_sha256") != source_digest
+            if (metadata.get("seed") != seed
+                    or (source_status is None and metadata.get("scheduled_config_sha256") != source_digest)
                     or metadata.get("scored") is not False
                     or metadata.get("reason") not in {"unstable_layout", "invalid_saved_layout"}):
                 raise ValueError("imported skip identity mismatch")
@@ -246,16 +309,29 @@ def _imported_attempts(settings, config, profile, *, document=None):
     return completed, skipped
 
 
-def create_scheduled_resume_import(settings, *, source_config, source_root, target_root, layouts):
+def create_scheduled_resume_import(settings, *, source_config, source_root, target_root, layouts,
+                                   concurrency_change=None):
     """停止旧写入进程后，创建绑定原始产物哈希的续跑引用。"""
     config, profile = prepare_scheduled_config(settings)
     source = load_scheduled_config(source_config)
     status = scheduled_resume_status(source)
     document = {
-        "schema_version": 1, "target_config_sha256": scheduled_config_digest(settings, config, profile),
+        "schema_version": 2, "target_config_sha256": scheduled_config_digest(settings, config, profile),
         "source_config": str(source_config), "source_config_sha256": status["config_sha256"],
         "source_root": str(source_root), "target_root": str(target_root), "artifacts": [],
+        "concurrency_change": deepcopy(concurrency_change),
+        "source_num_envs": source["num_envs"], "target_num_envs": settings["num_envs"],
     }
+    mappings = {}
+    for old, new in ((source_root, target_root),
+                     (Path(source["experiment"]).parent, Path(settings["experiment"]).parent),
+                     (source["output_directory"], settings["output_directory"])):
+        old, new = str(Path(old).resolve()), str(Path(new).resolve())
+        if old != new:
+            if old in mappings and mappings[old] != new:
+                raise ValueError("conflicting resume path mappings")
+            mappings[old] = new
+    document["relocations"] = [{"source": old, "target": new} for old, new in mappings.items()]
     for kind in ("completed", "skipped"):
         names = (("_result.json", "_manifest.json", "_audit.json", "_async_metrics.json", "_profile.yml")
                  if kind == "completed" else ("_skipped.json",))
@@ -269,12 +345,12 @@ def create_scheduled_resume_import(settings, *, source_config, source_root, targ
     return document
 
 
-def scheduled_resume_status(settings):
+def scheduled_resume_status(settings, *, _resume_ancestry=()):
     """在启动 GPU 服务前确认整段固定计划是否已有完整有效产物。"""
     config, profile = prepare_scheduled_config(settings)
     digest = scheduled_config_digest(settings, config, profile)
     root = Path(settings["output_directory"])
-    completed, skipped = _imported_attempts(settings, config, profile)
+    completed, skipped = _imported_attempts(settings, config, profile, ancestry=_resume_ancestry)
     for seed in settings["seeds"]:
         if seed in completed or seed in skipped:
             continue

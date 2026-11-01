@@ -27,6 +27,8 @@ class BackendConnector:
         self._startup_error = None
         self.capabilities = None
         self._shutdown_error = None
+        self.before_infer = None
+        self.on_forwarded = None
 
     def start(self, timeout_s=30.0):
         if self._thread is not None:
@@ -77,9 +79,13 @@ class BackendConnector:
                     continue
 
                 def forwarded():
-                    self._events.put(BackendEvent(batch.batch_id, "forwarded", time.monotonic()))
+                    sent_at = time.monotonic()
+                    ack = None if self.on_forwarded is None else self.on_forwarded(batch)
+                    self._events.put(BackendEvent(batch.batch_id, "forwarded", sent_at, ack))
 
                 try:
+                    if self.before_infer is not None:
+                        self.before_infer(batch)
                     result = adapter.infer(tuple((m.identity, m.payload) for m in batch.members), forwarded)
                 except Exception as exc:
                     self._events.put(

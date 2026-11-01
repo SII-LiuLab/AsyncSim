@@ -39,6 +39,7 @@ class EnvExecutionGate:
         self.deadline = None
         self.reason = None
         self.revision = 0
+        self.queued = False
         self._boundary_ready = boundary_ready
 
     def reset(self, episode_id: str, generation: int) -> None:
@@ -47,6 +48,7 @@ class EnvExecutionGate:
             raise ValueError("generation must increase on reset")
         self.episode_id, self.generation = episode_id, generation
         self.pending = self.deadline = self.reason = None
+        self.queued = False
         self.state = GateState.RUNNABLE
         self.revision += 1
 
@@ -61,11 +63,13 @@ class EnvExecutionGate:
             self.generation,
         )
 
-    def begin(self, identity: RequestIdentity, wall_now: float) -> bool:
+    def begin(self, identity: RequestIdentity, wall_now: float, *, queue_timeout_s=None) -> bool:
         if not self._boundary_ready():
             raise RuntimeError("handoff must begin at a completed scene boundary")
         if not math.isfinite(wall_now):
             raise ValueError("wall time must be finite")
+        if queue_timeout_s is not None and (not math.isfinite(queue_timeout_s) or queue_timeout_s <= 0):
+            raise ValueError("queue timeout must be finite and positive")
         if not self.matches(identity):
             raise ValueError("request identity does not match current environment")
         if self.state == GateState.HANDOFF and self.pending == identity:
@@ -73,9 +77,18 @@ class EnvExecutionGate:
         if not self.runnable:
             raise RuntimeError(f"environment gate is {self.state}")
         self.pending = identity
-        self.deadline = wall_now + self.handoff_timeout_s
+        self.queued = queue_timeout_s is not None
+        self.deadline = wall_now + (queue_timeout_s if self.queued else self.handoff_timeout_s)
         self.state = GateState.HANDOFF
         self.revision += 1
+        return True
+
+    def dispatch(self, identity: RequestIdentity, wall_now: float) -> bool:
+        self.check_timeout(wall_now)
+        if self.state != GateState.HANDOFF or self.pending != identity or not self.queued:
+            return False
+        self.queued = False
+        self.deadline = wall_now + self.handoff_timeout_s
         return True
 
     def forwarded(self, identity: RequestIdentity, wall_now: float) -> bool:
@@ -83,6 +96,7 @@ class EnvExecutionGate:
         if self.state != GateState.HANDOFF or identity != self.pending:
             return False
         self.pending = self.deadline = None
+        self.queued = False
         self.state = GateState.RUNNABLE
         self.revision += 1
         return True
@@ -95,7 +109,7 @@ class EnvExecutionGate:
 
     def check_timeout(self, wall_now: float) -> bool:
         if self.state == GateState.HANDOFF and wall_now >= self.deadline:
-            self.stop("handoff_timeout", failed=True)
+            self.stop("handoff_queue_timeout" if self.queued else "handoff_timeout", failed=True)
             return True
         return False
 
@@ -103,4 +117,5 @@ class EnvExecutionGate:
         self.state = GateState.FAILED if failed else GateState.STOPPED
         self.reason = reason
         self.pending = self.deadline = None
+        self.queued = False
         self.revision += 1

@@ -73,11 +73,14 @@ def build_robodojo_config(
     device_id: int = 0,
     eval_seed: int = 0,
     topology: str = "single",
+    clutter_env_limit: int | None = None,
 ) -> Any:
     """按 RoboDojo 原始 eval 入口的顺序组装环境配置。"""
     task_name = _name(task_name, "task_name")
     env_cfg_type = _name(env_cfg_type, "env_cfg_type")
     num_envs = _positive_int(num_envs, "num_envs")
+    if clutter_env_limit is not None:
+        clutter_env_limit = _positive_int(clutter_env_limit, "clutter_env_limit")
     if topology not in {"single", "multi_physics_scene"}:
         raise ValueError("unsupported simulator topology")
     if num_envs != 1 and topology == "single":
@@ -115,6 +118,8 @@ def build_robodojo_config(
             "eval_cfg": eval_cfg,
         }
     )
+    if clutter_env_limit is not None:
+        OmegaConf.update(env_cfg, "sim.scene.clutter_env_limit", clutter_env_limit, force_add=True)
     num_envs = resolve_random_task_num_envs(task_name, num_envs, env_cfg.sim)
     eval_cfg["num_envs"] = num_envs
     OmegaConf.update(env_cfg, "sim.scene.num_envs", num_envs, force_add=True)

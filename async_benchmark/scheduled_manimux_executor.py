@@ -97,20 +97,26 @@ class EnvBoundClient:
 
 
 class RemoteHandoffGate(EnvExecutionGate):
-    def __init__(self, client, *, timeout_s):
+    def __init__(self, client, *, timeout_s, queue_timeout_s=None):
         super().__init__(client.binding.env_index, handoff_timeout_s=timeout_s)
         self.client = client
+        self.queue_timeout_s = queue_timeout_s
         self.reset(client.binding.episode_id, client.binding.generation)
 
     def begin(self, identity, wall_now):
         if not self.matches(identity):
             raise ValueError("stale request identity")
-        self.client.request("handoff_begin", {"inference_request_id": identity.request_id})
-        return super().begin(identity, wall_now)
+        self.client.request("handoff_begin", {
+            "inference_request_id": identity.request_id, "queue_timeout_s": self.queue_timeout_s,
+        })
+        return super().begin(identity, wall_now, queue_timeout_s=self.queue_timeout_s)
 
     def forwarded(self, identity, wall_now):
         if self.pending != identity:
             return False
+        if self.queue_timeout_s is not None:
+            # The connector already delivered the group ACK on its own wire.
+            return super().forwarded(identity, wall_now)
         try:
             ack = self.client.request("handoff_forwarded", {"inference_request_id": identity.request_id})
         except Exception as exc:
@@ -252,11 +258,26 @@ class ScheduledManiMuxExecutor:
                 client = EnvBoundClient(AsyncSimClient(self.endpoint, timeout_s=self.request_timeout_s), binding)
                 clients[i] = client
                 handles.append(
-                    SimpleNamespace(env_index=i, gate=RemoteHandoffGate(client, timeout_s=self.handoff_timeout_s))
+                    SimpleNamespace(env_index=i, gate=RemoteHandoffGate(
+                        client, timeout_s=self.handoff_timeout_s,
+                        queue_timeout_s=float(self.config["policy"]["timeout_s"]),
+                    ))
                 )
             if not handles:
                 return results
             scheduler = EnvRequestScheduler(handles, max_batch_size=self.max_batch_size, max_wait_s=self.max_wait_s)
+            def handoff(batch, operation):
+                members = [dict(env_index=m.identity.env_index, episode_id=m.identity.episode_id,
+                                generation=m.identity.generation, request_id=m.identity.request_id)
+                           for m in batch.members]
+                reply = coordinator.request(operation, {"members": members})
+                if reply.get("accepted") != [True] * len(members):
+                    raise RuntimeError(f"{operation} rejected a batch member: {reply}")
+
+            # Only this IO owner uses the coordinator connection during rollout.
+            # ACK delivery must not wait for session.advance()/observation RPCs.
+            connector.before_infer = lambda batch: handoff(batch, "group_handoff_dispatch")
+            connector.on_forwarded = lambda batch: handoff(batch, "group_handoff_forwarded")
             for handle in handles:
                 i = handle.env_index
                 worker = ScheduledPolicyWorker(clients[i].binding, scheduler, connector.capabilities)
@@ -322,12 +343,12 @@ class ScheduledManiMuxExecutor:
             for client in clients.values():
                 _limit_cleanup_timeout(client.client)
             with ExitStack() as cleanup:
-                cleanup.callback(connector.close, timeout_s=self.request_timeout_s)
                 cleanup.callback(coordinator.close)
                 for client in clients.values():
                     cleanup.callback(client.close)
                 for session in sessions.values():
                     cleanup.callback(session.close)
+                cleanup.callback(connector.close, timeout_s=self.request_timeout_s)
 
 
 def xpolicylab_connector_factory(policy_config, group_id, *, capacity=8):
