@@ -4,32 +4,23 @@ import asyncio
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
-import sys
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "manimux"))
-
 from async_runtime.action_chunk import CanonicalActionChunk, CHUNK_EXECUTION
-from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.adapters.native_eef import NativeEEFActionAdapter, NativeJointActionAdapter
 from async_runtime.packet import PacketValidationError
 from async_server.runtime import SimulatorLoop
-from async_server.protocol import Request
 from async_server.server import AsyncSimServer
 from async_server.transport import WebSocketTransport
 from async_client import AsyncSimClient as AsyncClient
 from tests.test_native_atomic_action import AtomicNativeActionTests
-from tests.native_control_fixture import native_fixture
+from tests.test_native_eef_ablation import native_fixture
 from manimux.cli import load_config
 from manimux.embodiments.asyncsim.client import AsyncSimClient
 from manimux.policies import PolicyCapabilities
 from manimux.runtime.asyncsim import AsyncSimRuntime
-from manimux.runtime.native_chunk import NativeChunkExecution
 from manimux.runtime.inference import RequestState
 from manimux.runtime.safety import RuntimeState
 from manimux.types import InferenceResponse
@@ -137,6 +128,8 @@ class CPUClient(AsyncSimClient):
             lambda _s,_t:{0:{"left_joints":[0.]*7,"right_joints":[0.]*7}})
         self.runtime.register_stream("camera.head.rgb",25,
             lambda _s,_t:{0:np.zeros((2,3,3),dtype=np.uint8)})
+        self.runtime.set_policy_snapshot_handler(lambda streams,t:{
+            name:self.runtime._producers[name](name,t) for name in streams})
         self.runtime.set_result_provider(lambda:{"success_rate":0.,"execution_contract":self.adapter.audit()})
         self.loop=SimulatorLoop(self.runtime)
         self.episode_id=None
@@ -208,17 +201,6 @@ def configuration(count,mode):
 
 
 class NativeSerialFeedbackTests(unittest.TestCase):
-    def test_submission_limit_still_finishes_the_last_chunk(self):
-        clock = Clock()
-        client = CPUClient(clock)
-        worker = Worker(client, clock, 32)
-        runtime = AsyncSimRuntime(configuration(32, 'stream_async'), client=client, clock=clock, worker=worker)
-        run = runtime.run_policy(max_steps=1, timeout_s=10)
-        self.assertEqual(len(worker.requests), 1)
-        self.assertEqual(run['accepted_plans'], 1)
-        self.assertFalse(client.runtime.action_chunk_status()['busy'])
-        self.assertEqual(client.runtime.action_chunk_status()['last_completed_command_seq'], 32)
-
     def test_true_execution_feedback_overrides_timeline_estimates(self):
         runtime=AsyncSimRuntime(configuration(32,'stream_async'),client=object())
         class Timeline:
@@ -231,9 +213,9 @@ class NativeSerialFeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'bottom-level physics'):
             runtime.native_execution_complete({'action_chunk':{'enabled':True,'mode':CHUNK_EXECUTION,'busy':False}})
 
-    def test_serial_waits_for_32_or_50_complete_native_actions_despite_slow_rpcs(self):
+    def test_all_four_modes_wait_for_32_or_50_complete_native_actions_despite_slow_rpcs(self):
         for count in (32,50):
-            for mode in ('stream_async',):
+            for mode in ('stream_async','fresh_async','stream_paused','fresh_paused'):
                 with self.subTest(count=count,mode=mode):
                     clock=Clock();client=CPUClient(clock);worker=Worker(client,clock,count)
                     runtime=AsyncSimRuntime(configuration(count,mode),client=client,clock=clock,worker=worker)
@@ -259,99 +241,6 @@ class NativeSerialFeedbackTests(unittest.TestCase):
                     for start in (0,count):
                         np.testing.assert_array_equal(np.diff([r['start_physics_step'] for r in
                             client.adapter.records[start:start+count]]),10)
-
-
-class NativeChunkHelperTests(unittest.TestCase):
-    def setUp(self):
-        class ExistingClient:
-            episode_id = 'e'
-            inference_pause_token = None
-
-            def __init__(self):
-                self.requests = []
-
-            def request(self, op, payload):
-                self.requests.append((op, payload))
-                rows = payload['chunk']['commands']
-                first = rows[0]
-                return {'accepted': True, 'reason': 'accepted', 'episode_id': first['episode_id'],
-                        'plan_id': first['plan_id'], 'command_seq': first['command_seq'],
-                        'action_count': len(rows)}
-
-        self.client = ExistingClient()
-        self.execution = NativeChunkExecution(self.client, {'arm': 7}, action_space='joint_position', ttl_s=.2)
-        self.execution.reset('e')
-        self.chunk = SimpleNamespace(action_space='joint_position', groups={'arm': np.zeros((3, 7))},
-                                     horizon_steps=3, source_offset_steps=0, runtime_trajectory=None,
-                                     plan_id='plan', dt_ns=40_000_000)
-
-    def complete_health(self):
-        return {'episode': {'episode_id': 'e'}, 'action_chunk': {
-            'enabled': True, 'mode': self.execution.mode, 'busy': False,
-            'last_completed_plan_id': 'plan', 'last_completed_command_seq': 3,
-            'feedback': {'physics_step_id': 30, 'command_seq': 3, 'interpolation_tick': 10,
-                         'interpolation_ticks': 10, 'action_completed': True},
-        }}
-
-    def test_uses_only_public_generic_rpc_and_reserves_consecutive_sequences(self):
-        self.execution.submit(self.chunk, sim_ts=0.)
-        self.execution.submit(self.chunk, sim_ts=.04)
-        self.assertFalse(hasattr(self.client, 'submit_action_chunk'))
-        self.assertEqual([op for op, _ in self.client.requests], ['submit_action_chunk'] * 2)
-        self.assertEqual([[row['command_seq'] for row in payload['chunk']['commands']]
-                          for _, payload in self.client.requests], [[1, 2, 3], [4, 5, 6]])
-        np.testing.assert_array_equal(self.client.requests[0][1]['chunk']['commands'][0]['groups']['arm'],
-                                      self.chunk.groups['arm'][0])
-
-    def test_pause_resume_and_chunk_admission_are_one_rpc(self):
-        self.client.inference_pause_token = 'lease'
-        self.execution.submit(self.chunk, sim_ts=0.)
-        self.assertEqual(len(self.client.requests), 1)
-        op, payload = self.client.requests[0]
-        self.assertEqual((op, payload['token']), ('finish_inference', 'lease'))
-        self.assertEqual(len(payload['chunk']['commands']), 3)
-        self.assertIsNone(self.client.inference_pause_token)
-
-    def test_completion_matches_episode_final_sequence_and_last_physical_tick(self):
-        self.execution.submit(self.chunk, sim_ts=0.)
-        health = self.complete_health()
-        self.assertTrue(self.execution.complete(health))
-        for key, value in [('last_completed_command_seq', 2), ('last_completed_plan_id', 'other'), ('busy', True)]:
-            damaged = deepcopy(health)
-            damaged['action_chunk'][key] = value
-            self.assertFalse(self.execution.complete(damaged))
-        for key, value in [('command_seq', 2), ('interpolation_tick', 9), ('action_completed', False)]:
-            damaged = deepcopy(health)
-            damaged['action_chunk']['feedback'][key] = value
-            self.assertFalse(self.execution.complete(damaged))
-        health['episode']['episode_id'] = 'old'
-        with self.assertRaisesRegex(RuntimeError, 'another episode'):
-            self.execution.complete(health)
-
-    def test_reset_fences_sequences_and_missing_progress_never_falls_back(self):
-        self.execution.submit(self.chunk, sim_ts=0.)
-        self.execution.reset('next')
-        self.client.episode_id = 'next'
-        self.execution.submit(self.chunk, sim_ts=0.)
-        self.assertEqual(self.execution.command_seq, 3)
-        health = self.complete_health()
-        health['action_chunk']['feedback']['physics_step_id'] = True
-        with self.assertRaisesRegex(RuntimeError, 'bottom-level physics'):
-            self.execution.complete(health)
-
-    def test_native_eef_reuses_source_decoder_without_starting_runtime_motor_ik(self):
-        root = Path(__file__).resolve().parents[1]
-        cfg = load_config(
-            root / 'manimux/manimux/configs/experiments/asyncsim/robodojo_openwam_insert_key_motor.yaml',
-            local=root / 'manimux/manimux/configs/local/asyncsim_openwam.example.yaml',
-        )
-        cfg['run']['native_chunk_execution'] = True
-        cfg['robot']['options']['command_action_space'] = 'eef_pose'
-        with patch('manimux.policy_adapter.openwam.motor_eef.OpenWAMMotorEEFAdapter.create_command_controller',
-                   side_effect=AssertionError('native EEF must not start ManiMux IK')):
-            runtime = AsyncSimRuntime(cfg, client=object())
-        self.assertIsNone(runtime.command_controller)
-        self.assertEqual(runtime._native_execution.action_space, 'eef_pose')
 
 
 class NativeChunkWireTests(unittest.IsolatedAsyncioTestCase):

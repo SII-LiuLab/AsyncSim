@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import json
+import faulthandler
 import os
 from pathlib import Path
 import signal
@@ -21,27 +21,39 @@ for path in (PROJECT_ROOT, ROBODOJO_ROOT):
 from isaaclab.app import AppLauncher  # noqa: E402
 
 
+def _configure_control_imports(control_chain: str) -> None:
+    if control_chain not in {"native_joint", "native_eef", "manimux_compat_eef"}:
+        return
+    policy_root = ROBODOJO_ROOT / "XPolicyLab"
+    expected = policy_root / "client_server/ws/model_client.py"
+    if not expected.is_file():
+        raise FileNotFoundError(f"native EEF control requires the RoboDojo policy client: {expected}")
+    if str(policy_root) in sys.path:
+        sys.path.remove(str(policy_root))
+    # Prefer this client over installed copies without shadowing RoboDojo utils.
+    sys.path.insert(sys.path.index(str(ROBODOJO_ROOT)) + 1, str(policy_root))
+    import client_server.ws.model_client as native_client
+    if Path(native_client.__file__).resolve() != expected.resolve():
+        raise RuntimeError("native EEF control resolved a different RoboDojo policy client")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the RoboDojo-backed AsyncSim server")
     parser.add_argument("--task-name", required=True)
     parser.add_argument("--env-cfg", default="arx_x5")
     parser.add_argument("--profile", type=Path, default=PROJECT_ROOT / "async_config/profiles/manimux_zero_delay.yml")
     parser.add_argument("--eval-seed", type=int, default=0, help="RoboDojo Eval_Layout seed directory")
-    parser.add_argument("--topology", choices=("single", "multi_physics_scene"), default="single")
     parser.add_argument("--num-envs", type=int, default=1)
-    parser.add_argument("--scene-dynamics", choices=("cpu", "gpu"), default="gpu")
-    parser.add_argument("--handoff-timeout", type=float, default=10.0)
-    parser.add_argument("--control-chain", choices=("joint", "motor", "native_joint", "native_eef"), default="joint",
-                        help="motor applies physical targets already planned by the client")
-    parser.add_argument("--export-motor-config", type=Path,
-                        help="write robot metadata for the client's isolated IK worker")
     parser.add_argument("--device-id", type=int, default=0)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--tick-interval", type=float, default=0.0)
+    parser.add_argument("--pause-when-idle", action="store_true",
+                        help="Stop physics between complete native action chunks")
     parser.add_argument("--startup-timeout", type=float, default=900.0)
-    parser.add_argument("--clutter-env-limit", type=int,
-                        help="Override the native parallel environment cap for randomized tasks")
+    parser.add_argument("--control-chain", choices=("joint", "native_joint", "native_eef", "manimux_compat_eef", "motor"), default="joint")
+    parser.add_argument("--clutter-env-limit", type=int, default=1)
+    parser.add_argument("--native-policy-port", type=int)
     parser.add_argument(
         "--recording-root", type=Path, default=PROJECT_ROOT / "async_eval_result",
         help="allow per-eval video output only beneath this directory",
@@ -58,15 +70,6 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
     from async_server.transport import WebSocketTransport, WebSocketTransportThread
 
     profile = load_profile(args.profile)
-    scheduled = args.topology == "multi_physics_scene"
-    if args.num_envs < 1:
-        raise ValueError("--num-envs must be positive")
-    if args.num_envs != 1 and not scheduled:
-        raise ValueError("AsyncSim supports only --num-envs 1")
-    if args.control_chain.startswith("native_") and not scheduled:
-        raise ValueError("this launcher exposes native control only in scheduled mode")
-    if args.export_motor_config is not None and args.control_chain != "motor":
-        raise ValueError("--export-motor-config requires --control-chain motor")
 
     def runtime_factory():
         env = None
@@ -77,31 +80,20 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                 num_envs=args.num_envs,
                 device_id=args.device_id,
                 eval_seed=args.eval_seed,
-                topology=args.topology,
-                clutter_env_limit=args.clutter_env_limit,
             )
-            if args.control_chain in {"motor", "native_joint"}:
+            if args.control_chain == "motor":
                 for robot in config.robot.robots:
                     robot.need_planner = False
-            if scheduled:
-                from async_runtime.adapters.scheduled_env import ScheduledRoboDojoMixin
-                env = create_async_robodojo_env(config, simulation_app, environment_mixin=ScheduledRoboDojoMixin,
-                                               gpu_dynamics=args.scene_dynamics == "gpu")
-            else:
-                env = create_async_robodojo_env(config, simulation_app)
-            if args.export_motor_config is not None:
-                from async_runtime.adapters.motor_joint_mapper import motor_control_config
-
-                args.export_motor_config.parent.mkdir(parents=True, exist_ok=True)
-                args.export_motor_config.write_text(
-                    json.dumps(motor_control_config(env.robot_manager, sys.executable), indent=2) + "\n",
-                )
-            if scheduled:
-                from async_benchmark.scheduled_robodojo_runtime import ScheduledRoboDojoRuntime
-                return ScheduledRoboDojoRuntime(env, profile, control_chain=args.control_chain,
-                                               handoff_timeout_s=args.handoff_timeout)
+            native = args.control_chain in {"native_joint", "native_eef", "manimux_compat_eef"}
+            if native and args.native_policy_port is None:
+                raise ValueError("native EEF requires the real policy server port")
+            env = create_async_robodojo_env(
+                config, simulation_app,
+                native_policy_port=args.native_policy_port if native else None,
+            )
             bundle = build_robodojo_runtime(
-                env, profile, seed_transform=layout_seed_batch, control_chain=args.control_chain,
+                env, profile, seed_transform=layout_seed_batch,
+                control_chain=args.control_chain,
             )
             return bundle.runtime
         except BaseException:
@@ -113,16 +105,12 @@ def _serve(args: argparse.Namespace, simulation_app) -> None:
                     traceback.print_exc()
             raise
 
-    loop_type = SimulatorLoop
-    if scheduled:
-        from async_server.scheduled_runtime import ScheduledSimulatorLoop
-        loop_type = ScheduledSimulatorLoop
-    simulator = loop_type(
+    simulator = SimulatorLoop(
         runtime_factory,
         tick_interval_s=args.tick_interval,
         command_timeout_s=args.startup_timeout,
-        rebuild_on_reset=not scheduled,
-        **({"rebuild_on_group": True} if scheduled else {}),
+        pause_when_idle=args.pause_when_idle,
+        rebuild_on_reset=True,
     )
     transport = WebSocketTransportThread(
         WebSocketTransport(
@@ -162,11 +150,20 @@ def main(argv: list[str] | None = None) -> int:
     from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 
     args = _parser().parse_args(argv)
+    faulthandler.enable(all_threads=True)
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
+    if args.headless:
+        args.kit_args = (getattr(args, "kit_args", "") +
+                         " --/app/hangDetector/enabled=true"
+                         " --/app/hangDetector/timeout=900"
+                         " --/app/hangDetector/confirmationPrompt=false").strip()
+    _configure_control_imports(args.control_chain)
     if args.device_id < 0:
         raise ValueError("--device-id must be non-negative")
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device_id)
-    from qz_startup import isolate_kit
-    isolate_kit(args)
+    if os.environ.get("ASYNCSIM_STARTUP_ROOT"):
+        from qz_startup import isolate_kit
+        isolate_kit(args)
     add_zero_delay_kit_args(args)
     app_launcher = AppLauncher(args)
     simulation_app = app_launcher.app

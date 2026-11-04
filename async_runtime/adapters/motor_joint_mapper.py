@@ -3,49 +3,24 @@
 import math
 from copy import deepcopy
 
-import numpy as np
-
-
-def motor_control_config(robot_manager, worker_python):
-    """Export only robot metadata; the simulator never imports the client solver."""
-    mapper = MotorJointMapper(robot_manager)
-    robots = []
-    for robot in mapper.robots.values():
-        robots.append({
-            "robot_name": robot.robot_name, "prefix": robot.arm_name.removesuffix("_arm"),
-            "arm": robot_manager.process_name(robot.arm_name),
-            "grip": robot_manager.process_name(robot.gripper_name),
-            "joint_names": list(robot.arm_joints_name), "yml_path": robot.curobo_yml_path,
-            "base_pose": np.asarray(robot.entity_origin_pose).tolist(),
-            "scale": np.asarray(robot.gripper_scale).tolist(),
-            "sign": float(robot.gripper_move["sign"]), "mimic": list(robot.gripper_move["mimic"]),
-        })
-    return {"worker_python": str(worker_python), "robots": robots}
-
 
 def physical_motor_control_factory(base):
     class PhysicalMotorControl(base):
         def get_action(self, robot_manager, env_idx):
-            del env_idx
-            return {name: ({"position": deepcopy(self.control_info_dict[name]["position"]),
-                            "velocity": deepcopy(self.control_info_dict[name].get("velocity", 0))}
-                           if name in self.control_info_dict else None)
-                    for name in robot_manager.get_robot_obs_name()}
+            del robot_manager, env_idx
+            return {k: {"position": deepcopy(v["position"]),
+                        "velocity": deepcopy(v.get("velocity", [0.] * len(v["position"])))}
+                    for k, v in self.control_info_dict.items()}
     return PhysicalMotorControl
 
 
 class MotorJointMapper:
     def __init__(self, robot_manager):
         self.robot_manager = robot_manager
-        self.robots = {r.arm_name: r for r in robot_manager.robot_list
-                       if r.type == "target" and r.robot_type == "arm"}
-        sizes = {
-            name: (len(getattr(r, "arm_joint_indices", getattr(r, "arm_joints_name", ()))),
-                   len(getattr(r, "gripper_joint_indices", getattr(r, "gripper_joints_name", ()))))
-            for name, r in self.robots.items()
-        }
-        self.group_dims = {name: sum(size) for name, size in sizes.items()}
-        if len(self.robots) != 2 or any(size != (6, 2) for size in sizes.values()):
+        self.robots = {r.arm_name: r for r in robot_manager.robot_list if r.type == "target"}
+        self.group_dims = {name: len(r.arm_joints_name) + len(r.gripper_joints_name)
+                           for name, r in self.robots.items()}
+        if len(self.robots) != 2 or any(dim != 8 for dim in self.group_dims.values()):
             raise ValueError("physical motor interface requires two six-joint/two-finger X5 groups")
 
     def state_payload(self, observations):

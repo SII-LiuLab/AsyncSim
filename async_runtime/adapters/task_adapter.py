@@ -21,7 +21,7 @@ class TaskStatus:
 class TaskAdapter:
     """始终通过 RoboDojo 真实状态计算 episode 结果。"""
 
-    def __init__(self, env: Any, *, step_limit: int | None = None, scoped_rewards: Any = None):
+    def __init__(self, env: Any, *, step_limit: int | None = None):
         self.env = env
         self.reward_manager = getattr(env, "reward_manager", None)
         if self.reward_manager is None:
@@ -35,7 +35,6 @@ class TaskAdapter:
         self._success = [False] * self.num_envs
         self._last_rewards = [0.0] * self.num_envs
         self._last_scores = [0.0] * self.num_envs
-        self.scoped_rewards = scoped_rewards
 
     def reset(self, seed: Any = None, options: dict[str, Any] | None = None) -> TaskStatus:
         """重置任务并重新注册当前任务的 reward/score 条件。"""
@@ -83,28 +82,14 @@ class TaskAdapter:
                         for index in active:
                             hook(env_idx=index)
         final_check = any(self._action_count[index] >= self.step_limit for index in active)
-        if self.scoped_rewards is not None:
-            for index in active:
-                self.evaluate(final_check=self._action_count[index] >= self.step_limit, env_idx_list=[index])
-            return self.status()
-        return self.evaluate(final_check=final_check, env_idx_list=active)
+        return self.evaluate(final_check=final_check)
 
-    def evaluate(self, *, final_check: bool = False, env_idx_list=None) -> TaskStatus:
-        indices = self._env_indices(tuple(range(self.num_envs)) if env_idx_list is None else env_idx_list)
-        active = tuple(i for i in indices if not self._done[i])
-        if not active:
-            return self.status()
-        if self.scoped_rewards is not None:
-            rewards, scores = self.scoped_rewards.evaluate(active, final_check=final_check)
-            rewards = list(rewards)
-        else:
-            rewards = list(self.reward_manager.get_reward(final_check=final_check))
+    def evaluate(self, *, final_check: bool = False) -> TaskStatus:
+        rewards = list(self.reward_manager.get_reward(final_check=final_check))
         if len(rewards) != self.num_envs:
             raise ValueError("reward manager returned an unexpected number of rewards")
         get_score = getattr(self.reward_manager, "get_score", None)
-        if self.scoped_rewards is not None:
-            scores = list(scores)
-        elif callable(get_score):
+        if callable(get_score):
             try:
                 scores = list(get_score(reward_lst=rewards))
             except TypeError:
@@ -114,13 +99,11 @@ class TaskAdapter:
         if len(scores) != self.num_envs:
             raise ValueError("reward manager returned an unexpected number of scores")
 
-        for i in active:
-            self._last_rewards[i] = float(rewards[i])
-            self._last_scores[i] = float(scores[i])
+        self._last_rewards = [float(value) for value in rewards]
+        self._last_scores = [float(value) for value in scores]
         env_success = getattr(self.env, "success", None)
         env_end = getattr(self.env, "end_flag", None)
-        for index in active:
-            reward = self._last_rewards[index]
+        for index, reward in enumerate(self._last_rewards):
             if self._done[index]:
                 continue
             if reward > 1.0 - 1e-3:

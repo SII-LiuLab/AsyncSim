@@ -1,5 +1,7 @@
 # AsyncSim
 
+当前主线恢复为单环境实验使用的 `stage_rebuilt_kitfix_20261029_v1` 源码：包含逐 episode 重建 stage 的 reset 修复及 Kit 扩展启动修复。Pi05 使用原生 joint 动作，OpenWAM 使用原生 EEF 动作，由 RoboDojo 执行插值和必要的 IK。三个消融入口、依赖版本和验证范围见[单环境实验快照](docs/SINGLE_ENV_EXPERIMENT_SNAPSHOT.md)。
+
 AsyncSim 是基于 RoboDojo 的机器人策略异步评测框架。它将仿真推进与策略调用解耦，为不同传感器流配置独立的采样频率、延迟、抖动和丢帧，并通过 ManiMux 调度策略推理与动作执行。
 
 项目关注的问题是：在相同任务、场景种子和模型 checkpoint 下，同步评测、零注入延迟异步评测和带延迟异步评测的表现有什么差异？

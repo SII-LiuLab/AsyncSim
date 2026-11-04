@@ -1,5 +1,6 @@
 """Episode replacement closes the old stage and cannot reuse its bindings."""
 
+from dataclasses import replace
 from threading import current_thread
 import unittest
 import weakref
@@ -8,6 +9,9 @@ from async_runtime.episode import AsyncEpisodeRuntime
 from async_server.runtime import EpisodeMismatchError, SimulatorLoop, SimulatorLoopError
 from tests.test_async_server import make_runtime
 from tests.test_canonical_robodojo import CanonicalRoboDojoTests
+from tests.test_native_atomic_action import AtomicNativeActionTests
+from async_runtime.adapters.native_eef import NativeEEFActionAdapter, NativeJointActionAdapter
+from async_runtime.action_chunk import CanonicalActionChunk
 
 
 class EpisodeStageRebuildTests(unittest.TestCase):
@@ -176,26 +180,60 @@ class EpisodeStageRebuildTests(unittest.TestCase):
                 finally:
                     loop.close()
 
-    def test_default_reset_keeps_the_runtime(self):
-        runtime = make_runtime()
-        loop = SimulatorLoop(runtime)
-        loop._dispatch("reset", {})
-        loop._dispatch("reset", {})
-        self.assertIs(loop.runtime, runtime)
-        self.assertFalse(runtime._closed)
-        runtime.close()
+    def test_native_chunks_and_strict_pause_survive_each_rebuild(self):
+        for adapter_class in (NativeJointActionAdapter, NativeEEFActionAdapter):
+            with self.subTest(action_space=adapter_class.action_space):
+                environments, adapters = [], []
 
-    def test_failed_close_still_releases_callbacks_and_buffers(self):
-        runtime = make_runtime()
-        runtime.reset()
-        runtime.tick()
-        def fail():
-            raise RuntimeError("close failed")
-        runtime.add_close_handler(fail)
-        with self.assertRaisesRegex(RuntimeError, "close failed"):
-            runtime.close()
-        self.assertEqual(runtime._producers, {})
-        self.assertEqual(runtime._close_handlers, [])
-        self.assertTrue(all(not packets for packets in runtime._pending_stream_packets.values()))
-        self.assertIsNone(runtime._command_handler)
-        self.assertEqual(runtime.tick(), [])
+                def factory():
+                    env, adapter, runtime = AtomicNativeActionTests().fixture(adapter_class)
+                    environments.append(env)
+                    adapters.append(adapter)
+                    runtime.register_stream("camera.head.rgb", 25, lambda _s, _ts: len(environments))
+                    return runtime
+
+                loop = SimulatorLoop(factory, rebuild_on_reset=True, pause_when_idle=True)
+                loop._runtime = factory()
+                loop._runtime_generation = 1
+                for index in range(3):
+                    info = loop._dispatch("reset", {})
+                    self.assertEqual(info["episode_id"], f"episode-{index + 1:06d}")
+                    self.assertFalse(loop._should_tick())
+                    self.assertEqual(loop.runtime.clock.now(), 0)
+                    self.assertEqual(environments[-1].sim._sim_step_counter, 0)
+                    self.assertEqual(adapters[-1].records, [])
+                    observation = loop.runtime.get_latest("camera.head.rgb")
+                    self.assertEqual(observation.payload, index + 1)
+                    command = replace(AtomicNativeActionTests().command(adapter_class),
+                                      episode_id=info["episode_id"])
+                    packet = CanonicalActionChunk((command,), .04)
+                    loop._dispatch("submit_action_chunk", {"chunk": packet})
+                    for _ in range(10):
+                        self.assertTrue(loop._should_tick())
+                        loop._tick_once()
+                    self.assertFalse(loop._should_tick())
+                    self.assertEqual(adapters[-1].native_ticks, 10)
+                    self.assertEqual(environments[-1].sim._sim_step_counter, 10)
+                self.assertEqual([env.sim._sim_step_counter for env in environments], [10, 10, 10])
+                loop.runtime.close()
+
+    def test_replacement_revalidates_strict_pause_contract(self):
+        _, _, first = AtomicNativeActionTests().fixture(NativeJointActionAdapter)
+        invalid = AsyncEpisodeRuntime()
+        closed = []
+        invalid.add_close_handler(lambda: closed.append(True))
+        runtimes = iter((first, invalid))
+        loop = SimulatorLoop(lambda: next(runtimes), rebuild_on_reset=True, pause_when_idle=True)
+        loop.start()
+        try:
+            loop.call("reset")
+            with self.assertRaisesRegex(SimulatorLoopError, "restart the simulator"):
+                loop.call("reset")
+            self.assertEqual(closed, [True])
+            self.assertFalse(loop.call("health")["ready"])
+        finally:
+            loop.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

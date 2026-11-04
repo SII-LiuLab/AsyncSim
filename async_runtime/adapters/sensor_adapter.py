@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 import math
 from typing import Any
 
@@ -25,9 +24,6 @@ class SensorAdapter:
         render_adapter: RenderAdapter | None = None,
         stream_extractors: Mapping[str, StreamExtractor] | None = None,
         on_vision_snapshot: Callable[[Mapping[int, Mapping[str, Any]]], None] | None = None,
-        version_provider=None,
-        observation_reader=None,
-        copy_payload: bool = False,
     ):
         get_obs = getattr(obs_manager, "get_obs", None)
         if not callable(get_obs):
@@ -42,10 +38,6 @@ class SensorAdapter:
         self._cache_ts: float | None = None
         self._cache_vision_ready = False
         self._cache: Mapping[int, Mapping[str, Any]] | None = None
-        self._version_provider = version_provider
-        self._observation_reader = observation_reader
-        self._copy_payload = copy_payload
-        self._cache_version = None
 
     def capture(self, stream: str, capture_ts: float) -> Any:
         """返回一条流在 ``capture_ts`` 的原始 payload。"""
@@ -63,30 +55,36 @@ class SensorAdapter:
         self._cache_ts = None
         self._cache_vision_ready = False
         self._cache = None
-        self._cache_version = None
         if self.render_adapter is not None:
             self.render_adapter.reset()
 
+    def capture_policy_snapshot(self, streams: tuple[str, ...], capture_ts: float) -> dict[str, Any]:
+        """Sample one physical state without changing periodic sampling/cache state."""
+        if self.render_adapter is None:
+            raise RuntimeError("policy snapshots require a RenderAdapter")
+        self.render_adapter.capture(capture_ts, force=True)
+        observations = self.obs_manager.get_obs(env_idx_list=self.env_idx_list)
+        return {
+            stream: self.stream_extractors[stream](observations)
+            if stream in self.stream_extractors else self._extract_builtin(stream, observations)
+            for stream in streams
+        }
+
     def _snapshot(self, capture_ts: float, *, needs_vision: bool) -> Mapping[int, Mapping[str, Any]]:
         same_tick = self._cache_ts is not None and math.isclose(capture_ts, self._cache_ts, rel_tol=0.0, abs_tol=1e-12)
-        version = None if self._version_provider is None else self._version_provider()
-        same_tick = same_tick and self._cache_version == version
         must_refresh = self._cache is None or not same_tick or (needs_vision and not self._cache_vision_ready)
         if must_refresh:
             if needs_vision:
                 if self.render_adapter is None:
                     raise RuntimeError("camera streams require a RenderAdapter")
                 self.render_adapter.capture(capture_ts)
-            observations = (self.obs_manager.get_obs(env_idx_list=self.env_idx_list)
-                            if self._observation_reader is None
-                            else self._observation_reader(self.env_idx_list, needs_vision))
+            observations = self.obs_manager.get_obs(env_idx_list=self.env_idx_list)
             if not isinstance(observations, Mapping):
                 raise TypeError("ObsManager.get_obs() must return a mapping")
             if needs_vision and self.on_vision_snapshot is not None:
                 self.on_vision_snapshot(observations)
-            self._cache = deepcopy(observations) if self._copy_payload else observations
+            self._cache = observations
             self._cache_ts = capture_ts
-            self._cache_version = version
             self._cache_vision_ready = needs_vision
         return self._cache
 

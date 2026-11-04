@@ -10,10 +10,11 @@ from threading import Event, Thread, current_thread
 import time
 from typing import Any
 
-from async_runtime.action_chunk import CanonicalActionChunk
-from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
+from async_runtime.canonical_command import CanonicalCommand
+from async_runtime.action_chunk import CanonicalActionChunk
 from async_server.health import HealthStatus
+from async_server.ablation import AblationTransactions, IDLE_PAUSE_EXECUTION, MODES
 
 
 class SimulatorLoopError(RuntimeError):
@@ -29,15 +30,12 @@ class _Command:
     operation: str
     payload: dict[str, Any]
     result: Queue[tuple[bool, Any]] = field(default_factory=lambda: Queue(maxsize=1))
-    received_wall: float = field(default_factory=time.monotonic)
 
 
 class SimulatorLoop:
     """在单一 owner 线程中串行执行所有 runtime 和 simulator 调用。"""
 
     ACTIVE_STATES = frozenset({EpisodeState.READY, EpisodeState.RUNNING, EpisodeState.SAFE_HOLD})
-    RUNTIME_TYPE = AsyncEpisodeRuntime
-    supports_env_routing = False
 
     def __init__(
         self,
@@ -45,26 +43,30 @@ class SimulatorLoop:
         *,
         tick_interval_s: float = 0.001,
         command_timeout_s: float = 10.0,
+        pause_when_idle: bool = False,
         rebuild_on_reset: bool = False,
     ):
-        if not isinstance(runtime, self.RUNTIME_TYPE) and not callable(runtime):
+        if not isinstance(runtime, AsyncEpisodeRuntime) and not callable(runtime):
             raise TypeError("runtime must be an AsyncEpisodeRuntime or a runtime factory")
         if tick_interval_s < 0.0:
             raise ValueError("tick_interval_s must be non-negative")
         if command_timeout_s <= 0.0:
             raise ValueError("command_timeout_s must be greater than zero")
-        self._runtime = runtime if isinstance(runtime, self.RUNTIME_TYPE) else None
-        self._runtime_factory = None if isinstance(runtime, self.RUNTIME_TYPE) else runtime
         if not isinstance(rebuild_on_reset, bool):
             raise TypeError("rebuild_on_reset must be a boolean")
-        if rebuild_on_reset and self._runtime_factory is None:
+        if rebuild_on_reset and isinstance(runtime, AsyncEpisodeRuntime):
             raise ValueError("rebuild_on_reset requires a runtime factory")
+        self._runtime = runtime if isinstance(runtime, AsyncEpisodeRuntime) else None
+        self._runtime_factory = None if isinstance(runtime, AsyncEpisodeRuntime) else runtime
         self.rebuild_on_reset = rebuild_on_reset
         self._reset_attempts = 0
         self._runtime_generation = int(self._runtime is not None)
         self._rebuild_error: str | None = None
         self.tick_interval_s = float(tick_interval_s)
         self.command_timeout_s = float(command_timeout_s)
+        if not isinstance(pause_when_idle, bool):
+            raise TypeError("pause_when_idle must be a boolean")
+        self.pause_when_idle = pause_when_idle
         self._commands: Queue[_Command] = Queue()
         self._stop = Event()
         self._started = Event()
@@ -72,7 +74,7 @@ class SimulatorLoop:
         self._startup_error: Exception | None = None
         self._last_error: str | None = None
         self._auto_tick = True
-        self._command_received_wall = None
+        self.ablation = AblationTransactions()
 
     @property
     def running(self) -> bool:
@@ -150,10 +152,11 @@ class SimulatorLoop:
                 if self._runtime_factory is None:
                     raise SimulatorLoopError("runtime factory is unavailable")
                 runtime = self._runtime_factory()
-                if not isinstance(runtime, self.RUNTIME_TYPE):
-                    raise TypeError(f"runtime factory must return {self.RUNTIME_TYPE.__name__}")
+                if not isinstance(runtime, AsyncEpisodeRuntime):
+                    raise TypeError("runtime factory must return AsyncEpisodeRuntime")
                 self._runtime = runtime
                 self._runtime_generation += 1
+            self._validate_runtime(self.runtime)
         except Exception as exc:
             self._startup_error = exc
             self._started.set()
@@ -169,7 +172,7 @@ class SimulatorLoop:
                 if self._should_tick():
                     self._tick_once()
                     if self.tick_interval_s:
-                        time.sleep(self.tick_interval_s)
+                        self._service_between_ticks()
                 elif not processed:
                     try:
                         command = self._commands.get(timeout=max(self.tick_interval_s, 0.001))
@@ -182,9 +185,20 @@ class SimulatorLoop:
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
 
+    def _validate_runtime(self, runtime: AsyncEpisodeRuntime) -> None:
+        if not isinstance(runtime, AsyncEpisodeRuntime):
+            raise TypeError("runtime factory must return AsyncEpisodeRuntime")
+        if self.pause_when_idle:
+            from async_runtime.clock import DeterministicClock
+
+            if (not isinstance(runtime.clock, DeterministicClock)
+                    or not runtime.action_chunk_status()["enabled"]
+                    or runtime.command_delay_s != 0):
+                raise ValueError("idle pause requires native chunks, deterministic time and zero command delay")
+
     def _rebuild_runtime(self) -> None:
-        # Native close replaces the USD stage. Release all old bindings before
-        # allocating the new camera and IK resources on this same owner thread.
+        # Native env.close() replaces the USD stage. No adapter bound to the old
+        # stage may survive; construct the complete bundle again on this thread.
         replacement = None
         try:
             self.runtime.close()
@@ -192,10 +206,9 @@ class SimulatorLoop:
             replacement = self._runtime_factory()
             if replacement is self._runtime:
                 raise RuntimeError("runtime factory reused the closed runtime")
-            if not isinstance(replacement, self.RUNTIME_TYPE):
-                raise TypeError("runtime factory must return AsyncEpisodeRuntime")
+            self._validate_runtime(replacement)
         except Exception as exc:
-            if isinstance(replacement, self.RUNTIME_TYPE) and replacement is not self._runtime:
+            if isinstance(replacement, AsyncEpisodeRuntime) and replacement is not self._runtime:
                 try:
                     replacement.close()
                 except Exception:
@@ -212,6 +225,19 @@ class SimulatorLoop:
             "reset_attempts": self._reset_attempts,
         }
 
+    def _service_between_ticks(self) -> None:
+        """Serve RPCs during the existing pacing interval without extra physics."""
+        deadline = time.monotonic() + self.tick_interval_s
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                command = self._commands.get(timeout=remaining)
+            except Empty:
+                return
+            self._execute(command)
+
     def _drain_commands(self, limit: int = 64) -> bool:
         processed = False
         for _ in range(limit):
@@ -224,109 +250,141 @@ class SimulatorLoop:
         return processed
 
     def _execute(self, command: _Command) -> None:
-        previous = self._command_received_wall
-        self._command_received_wall = command.received_wall
         try:
             result = self._dispatch(command.operation, command.payload)
         except Exception as exc:
             command.result.put((False, exc))
         else:
             command.result.put((True, result))
-        finally:
-            self._command_received_wall = previous
 
     def _dispatch(self, operation: str, payload: dict[str, Any]) -> Any:
-        env_index = payload.pop("env_index", 0)
-        if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index != 0:
-            raise ValueError("single-environment runtime requires env_index=0")
-        return self._dispatch_episode(self.runtime, operation, payload)
-
-    def _dispatch_episode(self, runtime: AsyncEpisodeRuntime, operation: str, payload: dict[str, Any]) -> Any:
-        last_error = self._last_error
         if operation == "health":
-            episode = runtime.info().to_dict() if runtime.episode_id is not None else None
+            episode = self.runtime.info().to_dict() if self.runtime.episode_id is not None else None
             result = HealthStatus(
-                ready=last_error is None,
+                ready=self._last_error is None,
                 loop_running=True,
-                registered_streams=tuple(sorted(runtime.stream_scheduler.registrations())),
+                registered_streams=tuple(sorted(self.runtime.stream_scheduler.registrations())),
                 episode=episode,
-                last_error=last_error,
+                last_error=self._last_error,
             ).to_dict()
-            result["canonical_group_dims"] = runtime.command_group_dims
-            result["command_action_space"] = runtime.command_action_space
-            result["action_chunk"] = runtime.action_chunk_status()
-            result["num_envs"] = 1
+            result["canonical_group_dims"] = self.runtime.command_group_dims
+            result["command_action_space"] = self.runtime.command_action_space
+            result["action_chunk"] = self.runtime.action_chunk_status()
+            result["ablation_modes"] = list(MODES)
+            result["ablation"] = self.ablation.metrics()
+            result["idle_pause"] = self._idle_pause_status()
             result["episode_lifecycle"] = self._episode_lifecycle()
             return result
         if operation == "reset":
             self._auto_tick = False
+            self.ablation.reset()
             try:
                 if self._rebuild_error is not None:
                     raise SimulatorLoopError("stage rebuild failed; restart the simulator process")
                 if self.rebuild_on_reset and self._reset_attempts:
                     self._rebuild_runtime()
-                    runtime = self.runtime
                 self._reset_attempts += 1
                 episode_id = payload.get("episode_id")
                 if self.rebuild_on_reset and not episode_id:
                     episode_id = f"episode-{self._reset_attempts:06d}"
-                result = runtime.reset(
+                result = self.runtime.reset(
                     seed=payload.get("seed"), episode_id=episode_id,
                     recording_directory=payload.get("recording_directory"),
-                ).to_dict()
+                )
+                if self.pause_when_idle:
+                    self.runtime.capture_due_streams()
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 raise
             self._last_error = None
             self._auto_tick = True
-            return result
+            return result.to_dict()
 
         expected_episode = payload.pop("expected_episode", None)
-        self._ensure_episode(expected_episode, runtime)
+        self._ensure_episode(expected_episode)
         if operation == "streams":
-            return tuple(sorted(runtime.stream_scheduler.registrations()))
+            return tuple(sorted(self.runtime.stream_scheduler.registrations()))
         if operation == "poll":
             return [
                 packet.to_dict()
-                for packet in runtime.poll(
+                for packet in self.runtime.poll(
                     payload["stream"],
                     after_seq=payload.get("after_seq"),
                     sim_ts=payload.get("sim_ts"),
                 )
             ]
         if operation == "get_latest":
-            packet = runtime.get_latest(payload["stream"], sim_ts=payload.get("sim_ts"))
+            packet = self.runtime.get_latest(payload["stream"], sim_ts=payload.get("sim_ts"))
             return None if packet is None else packet.to_dict()
         if operation == "read_snapshot":
-            return runtime.read_snapshot(payload["streams"], sim_ts=payload.get("sim_ts"))
+            return self.runtime.read_snapshot(payload["streams"], sim_ts=payload.get("sim_ts"))
+        if operation == "policy_snapshot":
+            if self.pause_when_idle and payload.get("mode") not in {"stream_paused", "fresh_paused"}:
+                raise ValueError("idle-paused server requires a paused observation mode")
+            if "lease_timeout_s" in payload:
+                payload["timeout_s"] = payload.pop("lease_timeout_s")
+            return self.ablation.capture(self.runtime, **payload)
+        if operation == "finish_inference":
+            if self.pause_when_idle:
+                if payload.get("command") is not None:
+                    raise ValueError("idle pause accepts complete native chunks only")
+                if payload.get("chunk") is not None:
+                    self._validate_idle_chunk(payload["chunk"])
+            return self.ablation.finish(self.runtime, **payload)
         if operation == "submit_command":
+            if self.pause_when_idle:
+                raise ValueError("idle pause accepts complete native chunks only")
             command = payload["command"]
             if not isinstance(command, CanonicalCommand):
                 raise TypeError("command must be a CanonicalCommand")
-            return runtime.submit_command(command)
+            return self.runtime.submit_command(command)
         if operation == "submit_action_chunk":
             chunk = payload["chunk"]
             if not isinstance(chunk, CanonicalActionChunk):
                 raise TypeError("chunk must be a CanonicalActionChunk")
-            return runtime.submit_action_chunk(chunk)
+            if self.pause_when_idle:
+                self._validate_idle_chunk(chunk)
+            return self.runtime.submit_action_chunk(chunk)
         if operation == "get_metrics":
-            return {**runtime.metrics(), "episode_lifecycle": self._episode_lifecycle()}
+            return {**self.runtime.metrics(), "ablation": self.ablation.metrics(),
+                    "idle_pause": self._idle_pause_status(),
+                    "episode_lifecycle": self._episode_lifecycle()}
         if operation == "get_result":
-            return runtime.result()
+            return self.runtime.result()
         if operation == "safe_hold":
-            return runtime.safe_hold().to_dict()
+            self.ablation.release_owner(self.runtime, payload.get("session_id", ""))
+            return self.runtime.safe_hold().to_dict()
         raise SimulatorLoopError(f"unsupported simulator operation {operation!r}")
 
-    def _ensure_episode(self, expected_episode: str | None, runtime: AsyncEpisodeRuntime) -> None:
-        if runtime.episode_id is None:
+    def _ensure_episode(self, expected_episode: str | None) -> None:
+        if self.runtime.episode_id is None:
             raise SimulatorLoopError("reset must create an episode first")
-        if expected_episode is not None and expected_episode != runtime.episode_id:
+        if expected_episode is not None and expected_episode != self.runtime.episode_id:
             raise EpisodeMismatchError(
-                f"session episode {expected_episode!r} does not match current episode {runtime.episode_id!r}"
+                f"session episode {expected_episode!r} does not match current episode {self.runtime.episode_id!r}"
             )
 
     def _should_tick(self) -> bool:
+        if self.ablation.expired():
+            pause = self.ablation.pause
+            self.ablation.finish(self.runtime, token=pause["token"], session_id=pause["session_id"], reason="lease_expired")
+            self._last_error = "inference pause lease expired; reset is required"
+            self._auto_tick = False
+            self.runtime.safe_hold()
+        if self.ablation.pause is not None:
+            return False
+        if self.pause_when_idle and not self.runtime.action_chunk_status()["busy"]:
+            return False
         return self._auto_tick and self.runtime.episode_id is not None and self.runtime.state in self.ACTIVE_STATES
+
+    def _validate_idle_chunk(self, chunk: CanonicalActionChunk) -> None:
+        if chunk.first.apply_after_sim_ts > self.runtime.clock.now() + 1e-12:
+            raise ValueError("idle pause cannot advance time waiting for a future action")
+
+    def _idle_pause_status(self) -> dict[str, Any]:
+        return {"enabled": self.pause_when_idle,
+                "execution": IDLE_PAUSE_EXECUTION if self.pause_when_idle else None,
+                "physics_ticks": self.runtime.metrics_recorder.snapshot()["ticks"]}
 
     def _tick_once(self) -> None:
         try:

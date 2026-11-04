@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -37,6 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--policy", required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--ablation-mode", choices=("stream_async", "fresh_async", "stream_paused", "fresh_paused"), default="stream_async")
     parser.add_argument("--seeds", type=int, nargs="+", required=True, help="RoboDojo layout ids")
     parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "async_eval_result")
     parser.add_argument("--timeout", type=float, default=3600.0)
@@ -58,6 +60,9 @@ def _git_commit(root: Path = PROJECT_ROOT) -> str | None:
 
 async def _run(args: argparse.Namespace) -> tuple[Path, ...]:
     profile = load_profile(args.profile)
+    mode = getattr(args, "ablation_mode", "stream_async")
+    if mode != "stream_async":
+        profile = replace(profile, condition=f"ablation_{mode}")
     manimux_root = PROJECT_ROOT / "manimux"
     if str(manimux_root) not in sys.path:
         sys.path.insert(0, str(manimux_root))
@@ -68,6 +73,7 @@ async def _run(args: argparse.Namespace) -> tuple[Path, ...]:
         local=args.local,
         timeout_s=args.timeout, request_timeout_s=args.request_timeout,
         max_actions=args.max_actions,
+        ablation_mode=mode,
     )
     executor.validate_profile(args.task, profile.streams)
     experiment = args.experiment.expanduser().resolve()
@@ -78,7 +84,7 @@ async def _run(args: argparse.Namespace) -> tuple[Path, ...]:
         "xpolicylab_git_commit": _git_commit(manimux_root / "XPolicyLab"),
         "experiment_path": str(experiment),
         "experiment_sha256": hashlib.sha256(experiment.read_bytes()).hexdigest(),
-        "wire_version": "v1", "num_envs": 1,
+        "wire_version": "v1", "num_envs": 1, "ablation_mode": mode,
     }
     plan = BenchmarkPlan(
         task=args.task,

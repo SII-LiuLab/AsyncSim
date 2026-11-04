@@ -4,4 +4,3 @@
 [submodule "manimux"]
 	path = manimux
 	url = git@github.com:SII-LiuLab/manimux.git
-	branch = asyncsim-integration

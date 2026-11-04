@@ -41,20 +41,6 @@ def wait_until(predicate, timeout_s: float = 1.0) -> None:
 
 
 class MsgpackCodecTests(unittest.TestCase):
-    def test_retired_environment_routing_is_rejected_before_reset(self) -> None:
-        simulator = SimulatorLoop(make_runtime())
-        simulator.call = lambda operation, **payload: simulator._dispatch(operation, payload)
-        server = AsyncSimServer(simulator)
-        session = server.open_session()
-        for index in (1, -1, True):
-            with self.subTest(env_index=index):
-                response = server.handle(session.session_id, Request(str(index), "reset", {"env_index": index}))
-                self.assertFalse(response.ok)
-                self.assertEqual(response.error["code"], "invalid_request")
-        self.assertIsNone(simulator.runtime.episode_id)
-        response = server.handle(session.session_id, Request("single-reset", "reset", {"seed": 0}))
-        self.assertTrue(response.ok)
-
     def test_numpy_array_round_trip_preserves_shape_and_dtype(self) -> None:
         from async_server.transport import MsgpackCodec
 
@@ -67,25 +53,6 @@ class MsgpackCodecTests(unittest.TestCase):
 
 
 class ClientCompatibilityTests(unittest.IsolatedAsyncioTestCase):
-    async def test_heartbeat_allows_the_configured_rpc_deadline(self) -> None:
-        for timeout_s, expected in ((10, 20), (900, 900)):
-            with self.subTest(timeout_s=timeout_s), patch.object(
-                client_module, "connect", new_callable=AsyncMock,
-            ) as connect:
-                client = AsyncSimClient("ws://127.0.0.1:8765", timeout_s=timeout_s)
-                await client.connect()
-                self.assertEqual(connect.await_args.kwargs["ping_timeout"], expected)
-                self.assertEqual(client.timeout_s, timeout_s)
-
-    async def test_server_heartbeat_remains_bounded_and_configurable(self) -> None:
-        with patch("async_server.transport.serve", new_callable=AsyncMock) as serve:
-            transport = WebSocketTransport(None, ping_timeout_s=900)
-            await transport.start()
-            self.assertEqual(serve.await_args.kwargs["ping_timeout"], 900)
-        for invalid in (0, -1, float("inf"), float("nan")):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                WebSocketTransport(None, ping_timeout_s=invalid)
-
     async def test_proxy_option_is_only_passed_when_supported(self) -> None:
         for supports_proxy in (False, True):
             with self.subTest(supports_proxy=supports_proxy):
@@ -102,6 +69,24 @@ class ClientCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SimulatorLoopTests(unittest.TestCase):
+    def test_rpc_roundtrips_do_not_each_require_a_physics_tick(self) -> None:
+        simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.25)
+        simulator.start()
+        try:
+            episode = simulator.call("reset", seed=1)
+            time.sleep(0.03)
+            first = simulator.call("health")["episode"]["sim_ts"]
+            command = CanonicalCommand(episode["episode_id"], 1, first, first,
+                                       first + 1, "p", "joint_position", {"arm": [0.1]})
+            ack = simulator.call("submit_command", expected_episode=episode["episode_id"], command=command)
+            self.assertTrue(ack["accepted"])
+            self.assertEqual(simulator.call("health")["episode"]["sim_ts"], first)
+            metrics = simulator.call("get_metrics", expected_episode=episode["episode_id"])
+            self.assertEqual(metrics["runtime"]["commands"]["submitted"], 1)
+            self.assertEqual(metrics["runtime"]["commands"]["applied"], 0)
+        finally:
+            simulator.close()
+
     def test_runtime_factory_runs_inside_simulator_thread(self) -> None:
         factory_threads = []
 
@@ -171,6 +156,7 @@ class SimulatorLoopTests(unittest.TestCase):
 
             second = simulator.call("reset", seed=2)
             self.assertNotEqual(first["episode_id"], second["episode_id"])
+            wait_until(lambda: simulator.call("health")["episode"]["sim_ts"] >= 0.01)
             second_packets = simulator.call("poll", expected_episode=second["episode_id"], stream="proprio")
             self.assertTrue(second_packets)
             self.assertEqual({packet["episode_id"] for packet in second_packets}, {second["episode_id"]})
@@ -260,20 +246,6 @@ class ServerDispatchTests(unittest.TestCase):
 
 
 class ThreadedTransportTests(unittest.TestCase):
-    def test_network_thread_does_not_call_kits_global_asyncio_run(self) -> None:
-        simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
-        simulator.start()
-        transport = WebSocketTransportThread(
-            WebSocketTransport(AsyncSimServer(simulator), port=0), startup_timeout_s=2.0,
-        )
-        try:
-            with patch("asyncio.run", side_effect=AssertionError("Kit main loop must remain untouched")):
-                transport.start()
-                self.assertTrue(transport.running)
-                transport.close()
-        finally:
-            simulator.close()
-
     def test_transport_can_run_on_a_dedicated_network_thread(self) -> None:
         simulator = SimulatorLoop(make_runtime(), tick_interval_s=0.001)
         simulator.start()

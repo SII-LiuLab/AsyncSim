@@ -4,7 +4,6 @@ from copy import deepcopy
 import unittest
 
 from async_runtime.adapters import RenderAdapter, SensorAdapter, TaskAdapter
-from async_runtime.adapters.render_adapter import SceneRenderCoordinator
 from async_runtime.clock import DeterministicClock
 from async_runtime.episode import AsyncEpisodeRuntime
 
@@ -32,16 +31,6 @@ class FakeObsManager:
 
 
 class RenderAndSensorAdapterTests(unittest.TestCase):
-    def test_scheduled_render_uses_the_explicit_native_fence(self):
-        calls = []
-        render = SceneRenderCoordinator(lambda: calls.append("native"))
-        render.render()
-        self.assertEqual(calls, ["native"] * 3)
-        self.assertEqual(render.epoch, 1)
-        render.render()
-        self.assertEqual(calls, ["native"] * 6)
-        self.assertEqual(render.epoch, 2)
-
     def test_streams_are_extracted_and_camera_fence_is_coalesced(self) -> None:
         obs_manager = FakeObsManager()
         render = RenderAdapter(obs_manager)

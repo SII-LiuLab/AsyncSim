@@ -8,8 +8,7 @@ import numpy as np
 from async_runtime.adapters.canonical_joint_mapper import CanonicalJointMapper
 from async_runtime.adapters.native_eef import NativeEEFActionAdapter, NativeJointActionAdapter
 from async_runtime.episode import AsyncEpisodeRuntime, EpisodeState
-from tests.native_control_fixture import native_fixture
-from async_runtime.canonical_command import CanonicalCommand
+from tests.test_native_eef_ablation import native_fixture, NativeEEFTests
 
 
 class AtomicNativeActionTests(unittest.TestCase):
@@ -24,10 +23,7 @@ class AtomicNativeActionTests(unittest.TestCase):
         return env, adapter, runtime
 
     def command(self, cls, seq=1, expires=10.):
-        command = CanonicalCommand("e", seq, 0., 0., expires, "p", "eef_pose", {
-            "left_arm": (.1, .2, .3, 1., 0., 0., 0., .5),
-            "right_arm": (.2, .3, .4, 1., 0., 0., 0., .8),
-        })
+        command = NativeEEFTests().command(seq)
         groups = command.groups if cls is NativeEEFActionAdapter else {
             "left_arm": [.1] * 6 + [.5], "right_arm": [.2] * 6 + [.8]}
         return replace(command, action_space=cls.action_space, groups=groups,

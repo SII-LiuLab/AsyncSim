@@ -35,10 +35,7 @@ class ActionAdapter:
         num_envs = self._positive_int(getattr(env, "num_envs", None), "env.num_envs")
         self.num_envs = num_envs
         indices = (0,) if env_idx_list is None else tuple(env_idx_list)
-        if (
-            len(indices) != 1 or isinstance(indices[0], bool)
-            or not isinstance(indices[0], int) or not 0 <= indices[0] < num_envs
-        ):
+        if len(indices) != 1 or isinstance(indices[0], bool) or not isinstance(indices[0], int) or not 0 <= indices[0] < num_envs:
             raise ValueError("canonical joint commands require exactly one valid environment index")
         self.env_idx = indices[0]
         self.meta_control_factory = meta_control_factory or self._load_meta_control_factory()
@@ -58,7 +55,6 @@ class ActionAdapter:
         self.direct_motor_targets = direct_motor_targets
         self._canonical_target: dict[str, Any] | None = None
         self._canonical_fresh = False
-
     def apply_command(self, command: CanonicalCommand) -> None:
         self._canonical_target = self.canonical_mapper.control_target(command)
         self._canonical_fresh = True
@@ -69,14 +65,12 @@ class ActionAdapter:
 
     def advance(self, sim_ts: float, dt: float) -> None:
         """Apply the current target and always advance physics once."""
-        self.prepare_physics(sim_ts, dt)
-        self.env.sim_step(render=False)
-        self.complete_physics(sim_ts, dt)
-
-    def prepare_physics(self, sim_ts: float, dt: float) -> None:
-        """Write controls only; scheduled owners perform simulate/fetch separately."""
-        if self._canonical_target is not None:
-            control = deepcopy(self._canonical_target)
+        del sim_ts
+        target = self._canonical_target
+        if target is not None:
+            meta_controls: list[Any] = [[] for _ in range(self.num_envs)]
+            control = deepcopy(target)
+            # Official interactive tasks queue support-arm controls per physics tick.
             support_actions = getattr(self.env, "support_arm_action", None)
             if getattr(self.env, "interact", False) and support_actions is not None:
                 queue = support_actions[self.env_idx]
@@ -88,14 +82,11 @@ class ActionAdapter:
             meta_control = self.meta_control_factory(control)
             if not self.direct_motor_targets:
                 meta_control = self.control_manager.update_current_missing_ctrl_info(self.env_idx, meta_control)
-            self.control_manager.update_prev_control(self.env_idx, meta_control)
-            meta_controls: list[Any] = [[] for _ in range(self.num_envs)]
+                self.control_manager.update_prev_control(self.env_idx, meta_control)
             meta_controls[self.env_idx] = meta_control
             self.robot_manager.control_robot(meta_control_list=meta_controls)
-
-    def complete_physics(self, sim_ts: float, dt: float) -> None:
-        """Acknowledge controls only after this environment's successful fetch."""
-        if self._canonical_target is not None and self._canonical_fresh:
+        self.env.sim_step(render=False)
+        if target is not None and self._canonical_fresh:
             self._canonical_fresh = False
             if self.on_action_complete is not None:
                 self.on_action_complete((self.env_idx,))

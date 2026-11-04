@@ -26,8 +26,6 @@ class ClientSession:
     episode_id: str | None = None
     subscriptions: set[str] = field(default_factory=set)
     closed: bool = False
-    env_index: int | None = None
-    generation: int | None = None
     _responses: OrderedDict[str, tuple[dict[str, Any], Response]] = field(
         default_factory=OrderedDict,
         init=False,

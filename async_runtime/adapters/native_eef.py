@@ -14,7 +14,7 @@ class _NativePlanCaptured(Exception):
 
 
 class NativeEEFActionAdapter(ActionAdapter):
-    """Use RoboDojo-compatible native planning, but never its blocking loop.
+    """Use actual EvalEnv.take_action/IK/interpolation, but never its blocking loop.
 
     All planning and queue access runs on the simulator owner thread. The queue
     boundary ends native planning before it can step physics or count rewards.
@@ -27,21 +27,11 @@ class NativeEEFActionAdapter(ActionAdapter):
         super().__init__(*args, **kwargs)
         self.group_dims = dict.fromkeys(self.canonical_mapper.group_dims, 8)
         if not getattr(self.env, "native_eef_control", False):
-            raise ValueError("native EEF requires a RoboDojo-compatible native control implementation")
+            raise ValueError("native EEF requires an official EvalEnv control implementation")
         self._held_controls = None
         self.records = []
         self.native_ticks = 0
         self.discarded_ticks = 0
-        self._executing_tick = False
-        self._scene_step_id = None
-
-    def set_scene_step_provider(self, provider):
-        self._scene_step_id = provider
-
-    def _physics_step(self):
-        if self._scene_step_id is not None:
-            return int(self._scene_step_id())
-        return int(self.env.sim._sim_step_counter)
 
     def state_payload(self, observations):
         result = {}
@@ -78,7 +68,7 @@ class NativeEEFActionAdapter(ActionAdapter):
         sequences = []
         original_push = self.control_manager.push
         before_count = list(self.env.take_action_cnt)
-        before_step = self._physics_step()
+        before_step = self.env.sim._sim_step_counter
 
         def capture(indices, plans):
             if list(indices) != [self.env_idx] or len(plans) != 1 or not plans[0]:
@@ -88,16 +78,13 @@ class NativeEEFActionAdapter(ActionAdapter):
 
         self.control_manager.push = capture
         try:
-            if self.num_envs == 1:
-                self.env.take_action(action)
-            else:
-                self.env.take_action_batch([action], env_idx_list=[self.env_idx])
+            self.env.take_action(action)
         except _NativePlanCaptured:
             pass
         finally:
             self.control_manager.push = original_push
             self.env.take_action_cnt[:] = before_count
-        if self._physics_step() != before_step or not sequences:
+        if self.env.sim._sim_step_counter != before_step or not sequences:
             raise RuntimeError("native EEF planning advanced physics or produced no sequence")
         original_push([self.env_idx], [sequences])
         self._canonical_target = action
@@ -113,13 +100,13 @@ class NativeEEFActionAdapter(ActionAdapter):
         })
 
     def ready_for_command(self):
-        return not self._executing_tick and self.control_manager.control_queue[self.env_idx].is_empty()
+        return self.control_manager.control_queue[self.env_idx].is_empty()
 
     def execution_progress(self):
         current = self.records[-1] if self.records else {}
         sim = getattr(self.env, "sim", None)
         return {"physics_ready": sim is not None,
-                "physics_step_id": None if sim is None else self._physics_step(),
+                "physics_step_id": None if sim is None else int(sim._sim_step_counter),
                 "command_seq":current.get("command_seq"),
                 "interpolation_tick":current.get("executed_interpolation_ticks", 0),
                 "interpolation_ticks":current.get("native_interpolation_ticks", 0),
@@ -130,43 +117,33 @@ class NativeEEFActionAdapter(ActionAdapter):
         self._clear_queue()
         self._held_controls = None
 
-    def _pop_selected(self):
-        # ControlManager.pop([i]) calls get_empty(), which clears peer queues.
-        # Preserve its control conversion and previous-target semantics locally.
-        manager = self.control_manager
-        if self.num_envs == 1:
-            return manager.pop([self.env_idx])
-        control = manager.control_queue[self.env_idx].pop()
-        control = manager.update_current_missing_ctrl_info(self.env_idx, control)
-        manager.update_prev_control(self.env_idx, control)
-        controls = [[] for _ in range(self.num_envs)]
-        controls[self.env_idx] = control
-        return controls
-
-    def prepare_physics(self, sim_ts, dt):
-        if self._executing_tick:
-            raise RuntimeError("native control tick has not been fetched")
+    def advance(self, sim_ts, dt):
+        del sim_ts
         if self._canonical_target is not None:
             if not self.control_manager.control_queue[self.env_idx].is_empty():
-                self._held_controls = self._pop_selected()
-                self._executing_tick = True
+                self._held_controls = self.control_manager.pop([self.env_idx])
+                self.native_ticks += 1
+                if "executed_interpolation_ticks" in self.records[-1]:
+                    self.records[-1]["executed_interpolation_ticks"] += 1
             if self._held_controls is not None:
                 self.robot_manager.control_robot(meta_control_list=self._held_controls)
-
-    def complete_physics(self, sim_ts, dt):
-        if self._executing_tick:
-            self.native_ticks += 1
-            if self.records:
-                self.records[-1]["executed_interpolation_ticks"] += 1
-            self._executing_tick = False
-        super().complete_physics(sim_ts, dt)
+        self.env.sim_step(render=False)
+        if self._canonical_fresh:
+            self._canonical_fresh = False
+            if self.on_action_complete is not None:
+                self.on_action_complete((self.env_idx,))
+        if self._control_dt_ns is not None:
+            self._control_elapsed_ns += round(dt * 1e9)
+            if self._control_elapsed_ns >= self._control_dt_ns:
+                self._control_elapsed_ns -= self._control_dt_ns
+                if self.on_control_step is not None:
+                    self.on_control_step((self.env_idx,))
 
     def reset(self):
         super().reset()
         self.records = []
         self.native_ticks = 0
         self.discarded_ticks = 0
-        self._executing_tick = False
 
     def bind(self, runtime):
         self._bound_runtime = runtime
@@ -183,7 +160,7 @@ class NativeEEFActionAdapter(ActionAdapter):
         return {"action_space": self.action_space, "manimux_ik": False, "manimux_interpolation": False,
                 "interpolation_execution": self.interpolation_execution,
                 "robodojo_interpolation": True, "physics_during_inference": True,
-                "planner": getattr(self.env, "native_control_source", "src.eval_client.eval_env.EvalEnv.take_action"),
+                "planner": "src.eval_client.eval_env.EvalEnv.take_action",
                 "commands": self.records, "native_physics_ticks": self.native_ticks,
                 "chunk_execution":None if not getattr(self, "_bound_runtime", None) or not self._bound_runtime._chunk_mode
                     else {**self._bound_runtime.action_chunk_status(), "history":self._bound_runtime.action_chunks.history},

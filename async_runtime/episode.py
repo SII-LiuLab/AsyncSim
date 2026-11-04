@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 from enum import StrEnum
 import itertools
 import math
+from dataclasses import replace
 from typing import Any
 
-from async_runtime.action_chunk import ActionChunkBuffer, CanonicalActionChunk
 from async_runtime.canonical_command import CanonicalCommand, CommandBuffer
+from async_runtime.action_chunk import ActionChunkBuffer, CanonicalActionChunk
 from async_runtime.clock import DeterministicClock, SimClock
 from async_runtime.latency import LatencyModel
 from async_runtime.metrics import MetricsRecorder
@@ -64,8 +64,8 @@ class AsyncEpisodeRuntime:
         self.command_buffer = CommandBuffer()
         self.action_chunks = ActionChunkBuffer()
         self._chunk_mode = False
-        self._chunk_action_dt_s: float | None = None
-        self._command_progress: Callable[[], dict] | None = None
+        self._chunk_action_dt_s = None
+        self._command_progress = None
         self.metrics_recorder = MetricsRecorder()
         self.state = EpisodeState.CREATED
         self.episode_id: str | None = None
@@ -89,16 +89,44 @@ class AsyncEpisodeRuntime:
         self._command_release: ActionReleaseHandler | None = None
         self._command_ready: Callable[[], bool] | None = None
         self._last_command_applied: dict[str, Any] | None = None
-        self._prepared_tick: tuple[float, float] | None = None
-        self._deferred_clock = False
+        self._policy_snapshot_handler: Callable[[tuple[str, ...], float], dict[str, Any]] | None = None
+
+    def set_policy_snapshot_handler(self, handler: Callable[[tuple[str, ...], float], dict[str, Any]]) -> None:
+        self._policy_snapshot_handler = handler
+
+    def capture_policy_snapshot(self, streams: tuple[str, ...]) -> dict[str, Any]:
+        self._require_episode()
+        if self._policy_snapshot_handler is None:
+            raise RuntimeError("runtime does not support fresh policy snapshots")
+        for stream in streams:
+            self._get_buffer(stream)
+        now = self.clock.now()
+        sample_ns = self.clock.wall_now_ns()
+        payloads = self._policy_snapshot_handler(streams, now)
+        if self.clock.now() != now:
+            raise RuntimeError("policy capture advanced the simulation clock")
+        packets = {}
+        for stream in streams:
+            seq = self._seq_by_stream[stream]
+            self._seq_by_stream[stream] += 1
+            packet = StreamPacket(
+                episode_id=self.episode_id, stream=stream, seq=seq,
+                capture_ts=now, available_ts=now, payload=payloads[stream],
+                wall_ts_ns=sample_ns, metadata={"source": "policy_capture"},
+            )
+            packets[stream] = {"status": "available", "packet": packet.to_dict(), "age_s": 0.0}
+        return {
+            "episode_id": self.episode_id, "sim_ts": now,
+            "clock_anchor": {"sim_ts": now, "monotonic_ns": self.clock.wall_now_ns()},
+            "packets": packets,
+        }
 
     def set_command_handlers(
         self,
         group_dims: Mapping[str, int],
         apply: CommandHandler,
         release: ActionReleaseHandler | None = None,
-        *,
-        action_space: str = "joint_position",
+        *, action_space: str = "joint_position",
         ready: Callable[[], bool] | None = None,
         chunk_action_dt_s: float | None = None,
         progress: Callable[[], dict] | None = None,
@@ -115,13 +143,10 @@ class AsyncEpisodeRuntime:
             raise TypeError("command handlers must be callable")
         if ready is not None and not callable(ready):
             raise TypeError("command readiness handler must be callable or None")
+        if chunk_action_dt_s is not None and (ready is None or not math.isfinite(chunk_action_dt_s) or chunk_action_dt_s <= 0):
+            raise ValueError("chunk execution requires a completion gate and positive action period")
         if progress is not None and not callable(progress):
-            raise TypeError("command progress handler must be callable or None")
-        if chunk_action_dt_s is not None and (
-            ready is None or progress is None or isinstance(chunk_action_dt_s, bool)
-            or not math.isfinite(chunk_action_dt_s) or chunk_action_dt_s <= 0
-        ):
-            raise ValueError("chunk execution requires physical completion/progress callbacks and a positive action period")
+            raise TypeError("command progress handler must be callable")
         if action_space not in {"joint_position", "eef_pose"}:
             raise ValueError("unsupported command action space")
         if action_space == "eef_pose" and any(dim != 8 for dim in group_dims.values()):
@@ -195,17 +220,19 @@ class AsyncEpisodeRuntime:
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
-        # Bound callbacks retain the old simulator, cameras and IK planners.
+        # Bound methods and closures retain the complete simulator/IK graph.
+        # Release them even when native teardown failed; a closed runtime cannot
+        # execute another episode or keep the old stage's sensor buffers alive.
         self._close_handlers.clear()
         self._reset_handlers.clear()
         self._producers.clear()
         self._physics_handler = None
         self._result_provider = None
+        self._policy_snapshot_handler = None
         self._command_handler = None
         self._command_release = None
         self._command_ready = None
         self._command_progress = None
-        self._prepared_tick = None
         for buffer in self._buffers.values():
             buffer.reset()
         for pending in self._pending_stream_packets.values():
@@ -221,8 +248,6 @@ class AsyncEpisodeRuntime:
         if self._closed:
             raise RuntimeError("cannot reset a closed runtime")
         self.state = EpisodeState.RESETTING
-        self._prepared_tick = None
-        self._deferred_clock = False
         self.seed = seed
         self.recording_directory = recording_directory
         self.episode_id = episode_id or f"episode-{next(self._episode_counter):06d}"
@@ -255,63 +280,31 @@ class AsyncEpisodeRuntime:
         return self.info()
 
     def tick(self, dt: float | None = None) -> list[StreamPacket]:
-        phase = self.prepare_tick(dt)
-        if phase is None:
-            return []
-        sim_ts, dt = phase
-        if self._physics_handler is not None:
-            self._physics_handler(sim_ts, dt)
-        return self.complete_tick()
-
-    def prepare_tick(self, dt: float | None = None, *, defer_clock: bool = False) -> tuple[float, float] | None:
-        """Admit commands at the next boundary, without stepping any physics.
-
-        The owner must call complete_tick only after its scene was fetched. A
-        prepared tick cannot be interleaved with another tick or a handoff.
-        """
         self._require_episode()
-        if self._prepared_tick is not None:
-            raise RuntimeError("previous physics tick has not completed")
         if self.state == EpisodeState.READY:
             self.start()
         if self.state not in (EpisodeState.RUNNING, EpisodeState.SAFE_HOLD):
-            return None
+            return []
         if dt is None:
             dt = self.physics_dt
-        if not math.isfinite(dt) or dt <= 0:
-            raise ValueError("tick dt must be finite and positive")
-        self._deferred_clock = defer_clock
-        if defer_clock:
-            if not isinstance(self.clock, DeterministicClock):
-                raise ValueError("deferred physical clock requires a step-driven clock")
-            sim_ts = self.clock.now() + dt
-        else:
-            self.clock.advance(dt)
-            sim_ts = self.clock.now()
-            self.metrics_recorder.tick()
-        self._prepared_tick = (sim_ts, dt)
+        self.clock.advance(dt)
+        sim_ts = self.clock.now()
+        self.metrics_recorder.tick()
+
         if self.state == EpisodeState.RUNNING:
             self._apply_due_command(sim_ts)
-        return self._prepared_tick
 
-    def confirm_physics_tick(self) -> None:
-        """Commit local time after a successful scene fetch, before feedback."""
-        if self._prepared_tick is None:
-            raise RuntimeError("no prepared physics tick")
-        if self._deferred_clock:
-            self.clock.advance(self._prepared_tick[1])
-            self.metrics_recorder.tick()
-            self._deferred_clock = False
-
-    def complete_tick(self) -> list[StreamPacket]:
-        """Publish physical completion and sample this env's independent streams."""
-        if self._prepared_tick is None:
-            raise RuntimeError("no prepared physics tick")
-        self.confirm_physics_tick()
-        sim_ts, _ = self._prepared_tick
-        self._prepared_tick = None
+        if self._physics_handler is not None:
+            self._physics_handler(sim_ts, dt)
         if self._chunk_mode and self._command_ready():
             self.action_chunks.complete_action(sim_ts)
+
+        return self.capture_due_streams()
+
+    def capture_due_streams(self) -> list[StreamPacket]:
+        """Publish scheduled observations without advancing physical or simulation time."""
+        self._require_episode()
+        sim_ts = self.clock.now()
         packets = []
         for event in self.stream_scheduler.tick(sim_ts):
             packet = self._capture(event.stream, event.capture_ts)
@@ -378,28 +371,23 @@ class AsyncEpisodeRuntime:
             reason = "expired"
         elif command.action_space != self.command_action_space:
             reason = "action_space_mismatch"
-        elif {k: len(v) for k, v in command.groups.items()} != self._command_group_dims:
+        elif {k:len(v) for k,v in command.groups.items()} != self._command_group_dims:
             reason = "group_mismatch"
         else:
-            chunk = replace(chunk, commands=tuple(replace(
-                row, apply_after_sim_ts=row.apply_after_sim_ts + self.command_delay_s,
-            ) for row in chunk.commands))
+            chunk = replace(chunk, commands=tuple(replace(c,
+                apply_after_sim_ts=c.apply_after_sim_ts + self.command_delay_s) for c in chunk.commands))
             reason = self.action_chunks.submit(chunk, self.clock.now())
             if reason == "accepted":
                 self._chunk_mode = True
                 for _ in chunk.commands:
                     self.metrics_recorder.record_command_submitted()
-        return {
-            "episode_id": command.episode_id, "plan_id": command.plan_id,
-            "command_seq": command.command_seq, "action_count": len(chunk.commands),
-            "accepted": reason in {"accepted", "duplicate"}, "reason": reason,
-        }
+        return {"episode_id":command.episode_id, "plan_id":command.plan_id,
+                "command_seq":command.command_seq, "action_count":len(chunk.commands),
+                "accepted":reason in {"accepted", "duplicate"}, "reason":reason}
 
-    def action_chunk_status(self) -> dict[str, Any]:
-        return {
-            **self.action_chunks.status(), "enabled": self._chunk_action_dt_s is not None,
-            "feedback": {} if self._command_progress is None else self._command_progress(),
-        }
+    def action_chunk_status(self):
+        return {**self.action_chunks.status(), "enabled":self._chunk_action_dt_s is not None,
+                "feedback":{} if self._command_progress is None else self._command_progress()}
 
     def read_snapshot(self, streams: tuple[str, ...], sim_ts: float | None = None) -> dict[str, Any]:
         self._require_episode()
@@ -494,7 +482,7 @@ class AsyncEpisodeRuntime:
                 "last_applied": self._last_command_applied,
             },
             "runtime": self.metrics_recorder.snapshot(),
-            "action_chunk": {**self.action_chunk_status(), "history": self.action_chunks.history},
+            "action_chunk": {**self.action_chunk_status(), "history":self.action_chunks.history},
         }
 
     def result(self) -> dict[str, Any]:
@@ -554,7 +542,8 @@ class AsyncEpisodeRuntime:
                     self.metrics_recorder.record_stream_dropped(stream, overflow_drops, reason="overflow")
 
     def _apply_due_command(self, sim_ts: float) -> None:
-        # A native action finishes its physical interpolation before any replacement.
+        # Native interpolation is non-preemptible, including by target expiry.
+        # Explicit safe_hold/reset still bypass this gate for safety.
         if self._command_ready is not None and not self._command_ready():
             return
         if self._chunk_mode:
@@ -563,11 +552,9 @@ class AsyncEpisodeRuntime:
                 self._command_handler(command)
                 self.metrics_recorder.record_command_applied(command.issued_sim_ts, sim_ts)
                 self._last_applied_seq = command.command_seq
-                self._last_command_applied = {
-                    "command_seq": command.command_seq, "plan_id": command.plan_id,
-                    "issued_sim_ts": command.issued_sim_ts, "applied_sim_ts": sim_ts,
-                    "latency_s": sim_ts - command.issued_sim_ts,
-                }
+                self._last_command_applied = {"command_seq":command.command_seq,
+                    "plan_id":command.plan_id, "issued_sim_ts":command.issued_sim_ts,
+                    "applied_sim_ts":sim_ts, "latency_s":sim_ts-command.issued_sim_ts}
             return
         expired_before = self.command_buffer.expired
         command, expired_hold = self.command_buffer.tick(sim_ts)

@@ -11,23 +11,18 @@ OPERATIONS = frozenset(
     {
         "health",
         "reset",
+        "attach",
         "subscribe",
         "poll",
         "get_latest",
         "read_snapshot",
+        "policy_snapshot",
+        "finish_inference",
         "submit_command",
         "submit_action_chunk",
         "get_metrics",
         "get_result",
         "close",
-        "group_prepare",
-        "group_start",
-        "group_handoff_dispatch",
-        "group_handoff_forwarded",
-        "env_bind",
-        "handoff_begin",
-        "handoff_forwarded",
-        "handoff_fail",
     }
 )
 

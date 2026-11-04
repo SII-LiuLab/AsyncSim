@@ -21,12 +21,16 @@ class AsyncSimRuntimeBenchmarkExecutor:
         timeout_s: float = 3600.0,
         request_timeout_s: float = 900.0, max_actions: int = 10_000,
         runtime_factory: Callable[..., Any] | None = None,
+        ablation_mode: str = "stream_async",
     ) -> None:
         from manimux.cli import load_config
         from manimux.runtime.asyncsim import AsyncSimRuntime
 
         self.experiment = Path(experiment).expanduser().resolve()
         self.config = load_config(self.experiment, local=local)
+        if ablation_mode not in {"stream_async", "fresh_async", "stream_paused", "fresh_paused"}:
+            raise ValueError("unknown ablation mode")
+        self.config["run"]["ablation_mode"] = ablation_mode
         if self.config["robot"]["type"] != "asyncsim":
             raise ValueError("benchmark experiment must select robot.type=asyncsim")
         if self.config["policy"]["worker"] == "xpolicylab_ws" and not self.config["policy"]["expected_backend"]:
@@ -40,10 +44,25 @@ class AsyncSimRuntimeBenchmarkExecutor:
         self.timeout_s = timeout_s
         self.request_timeout_s = request_timeout_s
         self.max_actions = max_actions
+        if runtime_factory is None and self.config["robot"]["options"].get("motor_control_config"):
+            from manimux.runtime.compat_motor import CompatibleMotorRuntime
+            runtime_factory = CompatibleMotorRuntime
         self.runtime_factory = runtime_factory or AsyncSimRuntime
 
     def validate_profile(self, task: str, streams: Mapping[str, object]) -> None:
-        validate_manimux_profile(self.config, task, streams)
+        if task != self.config["run"]["task"]:
+            raise ValueError("benchmark task does not match ManiMux experiment run.task")
+        options = self.config["robot"]["options"]
+        required = {options.get("state_stream", "proprio.joint_state")}
+        required.update(self.config["run"].get("observation_streams", []))
+        for sensor in self.config["sensors"]:
+            required.update(sensor["options"]["streams"].values())
+        instruction_stream = self.config["run"].get("instruction_stream")
+        if instruction_stream:
+            required.add(instruction_stream)
+        missing = required - set(streams)
+        if missing:
+            raise ValueError(f"profile lacks ManiMux observation streams: {sorted(missing)}")
 
     async def run(self, request: BenchmarkRequest) -> EpisodeOutcome:
         if request.condition.kind != "async" or request.condition.profile is None:
@@ -52,9 +71,7 @@ class AsyncSimRuntimeBenchmarkExecutor:
         config = deepcopy(self.config)
         from manimux.embodiments.asyncsim import AsyncSimClient
 
-        client = AsyncSimClient(
-            config["robot"]["options"]["endpoint"], timeout_s=self.request_timeout_s,
-        )
+        client = AsyncSimClient(config["robot"]["options"]["endpoint"], timeout_s=self.request_timeout_s)
         runtime = self.runtime_factory(config, client=client)
         run = await asyncio.to_thread(
             runtime.run_policy, seed=request.seed,
@@ -65,55 +82,42 @@ class AsyncSimRuntimeBenchmarkExecutor:
             ),
             timeout_s=self.timeout_s,
         )
-        return outcome_from_manimux_run(run, config, request.output_directory)
-
-
-def validate_manimux_profile(config: dict, task: str, streams: Mapping[str, object]) -> None:
-    if task != config["run"]["task"]:
-        raise ValueError("benchmark task does not match ManiMux experiment run.task")
-    options = config["robot"]["options"]
-    required = {options.get("state_stream", "proprio.joint_state")}
-    required.update(config["run"].get("observation_streams", []))
-    for sensor in config["sensors"]:
-        required.update(sensor["options"]["streams"].values())
-    instruction_stream = config["run"].get("instruction_stream")
-    if instruction_stream:
-        required.add(instruction_stream)
-    missing = required - set(streams)
-    if missing:
-        raise ValueError(f"profile lacks ManiMux observation streams: {sorted(missing)}")
-
-
-def outcome_from_manimux_run(run: Mapping[str, Any], config: dict, output_directory: Path) -> EpisodeOutcome:
-    """Share artifact/result normalization with the fixed-group executor."""
-    raw = run["asyncsim_result"]
-    if raw["state"] not in {"succeeded", "failed", "finished"}:
-        raise RuntimeError(f"AsyncSim episode did not terminate: {raw['state']}")
-    result = raw["result"]
-    if not isinstance(result, Mapping):
-        raise ValueError("AsyncSim result is not a mapping")
-    audit = dict(run["audit"])
-    audit["manimux"] = {
-        "session_id": run["session_id"], "episode_id": run["episode_id"],
-        "backend_metadata": run["backend_metadata"],
-        "accepted_plans": run["accepted_plans"], "rejected_plans": run["rejected_plans"],
-        "rejection_reasons": run["rejection_reasons"],
-    }
-    if "native_control_audit" in result:
-        audit["native_control"] = result["native_control_audit"]
-    output_directory.joinpath("_manimux_config.json").write_text(
-        json.dumps(config, default=str, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
-    )
-    sim_ts = float(raw["sim_ts"])
-    return EpisodeOutcome(
-        episode_id=str(raw["episode_id"]),
-        success_rate=float(result["success_rate"]), score=float(result["score"]),
-        episode_time_s=sim_ts, action_count=int(result.get("action_count", 0)),
-        policy_inference_time_s=run["inference_time_s"],
-        sim_real_time_factor=sim_ts / max(run["wall_elapsed_s"], 1e-12),
-        episode_count=int(result.get("episode_count", 1)),
-        termination_reason=str(raw["state"]),
-        extra={"details": result.get("details", {}), "manimux_session_id": run["session_id"],
-               **{key: result[key] for key in ("evaluation_dt_s", "evaluation_steps") if key in result}},
-        runtime_metrics=run["asyncsim_metrics"], audit=audit, packets=run["packets"],
-    )
+        raw = run["asyncsim_result"]
+        if raw["state"] not in {"succeeded", "failed", "finished"}:
+            raise RuntimeError(f"AsyncSim episode did not terminate: {raw['state']}")
+        result = raw["result"]
+        if not isinstance(result, Mapping):
+            raise ValueError("AsyncSim result is not a mapping")
+        audit = dict(run["audit"])
+        if "execution_contract" in result:
+            audit["execution_contract"] = dict(result["execution_contract"])
+            if "physics_during_inference" in audit["execution_contract"]:
+                audit["execution_contract"]["physics_during_inference"] = config["run"]["ablation_mode"] not in {
+                    "stream_paused", "fresh_paused",
+                }
+        audit["ablation"] = run["asyncsim_metrics"].get("ablation", {})
+        audit["idle_pause"] = run["asyncsim_metrics"].get("idle_pause", {})
+        audit["episode_lifecycle"] = run["asyncsim_metrics"].get("episode_lifecycle", {})
+        audit["manimux"] = {
+            "session_id": run["session_id"], "episode_id": run["episode_id"],
+            "backend_metadata": run["backend_metadata"],
+            "accepted_plans": run["accepted_plans"], "rejected_plans": run["rejected_plans"],
+            "rejection_reasons": run["rejection_reasons"],
+        }
+        request.output_directory.joinpath("_manimux_config.json").write_text(
+            json.dumps(config, default=str, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
+        sim_ts = float(raw["sim_ts"])
+        return EpisodeOutcome(
+            episode_id=str(raw["episode_id"]),
+            success_rate=float(result["success_rate"]), score=float(result["score"]),
+            episode_time_s=sim_ts, action_count=int(result.get("action_count", 0)),
+            policy_inference_time_s=run["inference_time_s"],
+            sim_real_time_factor=sim_ts / max(run["wall_elapsed_s"], 1e-12),
+            episode_count=int(result.get("episode_count", 1)),
+            termination_reason=str(raw["state"]),
+            extra={"details": result.get("details", {}), "manimux_session_id": run["session_id"],
+                   "ablation_mode": config["run"]["ablation_mode"],
+                   **{key: result[key] for key in ("evaluation_dt_s", "evaluation_steps") if key in result}},
+            runtime_metrics=run["asyncsim_metrics"], audit=audit, packets=run["packets"],
+        )

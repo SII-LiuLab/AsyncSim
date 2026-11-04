@@ -34,7 +34,7 @@ class AsyncSimClient:
     """在单连接上串行关联请求和响应。"""
 
     def __init__(
-        self, uri: str, *, timeout_s: float = 10.0, max_size: int = 64 * 1024 * 1024,
+        self, uri: str, *, timeout_s: float = 10.0, max_size: int = 64 * 1024 * 1024, env_index: int = 0,
     ):
         if not isinstance(uri, str) or not uri.strip():
             raise ValueError("uri must be a non-empty string")
@@ -43,12 +43,13 @@ class AsyncSimClient:
         self.uri = uri
         self.timeout_s = float(timeout_s)
         self.max_size = max_size
+        if isinstance(env_index, bool) or not isinstance(env_index, int) or env_index < 0:
+            raise ValueError("env_index must be a non-negative integer")
+        self.env_index = env_index
         self.episode_id: str | None = None
         self._connection: ClientConnection | None = None
         self._request_ids = itertools.count(1)
         self._lock = asyncio.Lock()
-        self.env_index: int | None = None
-        self.generation: int | None = None
 
     @property
     def connected(self) -> bool:
@@ -74,14 +75,7 @@ class AsyncSimClient:
     ) -> dict[str, Any]:
         connection = self._require_connection()
         request_id = request_id or f"request-{next(self._request_ids):08d}"
-        values = {} if payload is None else dict(payload)
-        if self.env_index is not None and operation not in {"env_bind", "group_prepare", "group_start"}:
-            identity = {"env_index": self.env_index, "generation": self.generation, "episode_id": self.episode_id}
-            for key, value in identity.items():
-                if key in values and values[key] != value:
-                    raise ValueError(f"request cannot override bound {key}")
-                values[key] = value
-        request = Request(request_id, operation, values)
+        request = Request(request_id, operation, {} if payload is None else payload)
         async with self._lock:
             await asyncio.wait_for(connection.send(MsgpackCodec.encode(request.to_dict())), self.timeout_s)
             raw_response = await asyncio.wait_for(connection.recv(), self.timeout_s)
@@ -98,33 +92,10 @@ class AsyncSimClient:
         return dict(response.payload)
 
     async def health(self) -> dict[str, Any]:
-        return await self.request("health")
-
-    async def prepare_group(self, seeds, *, episode_ids=None, recording_directories=None, active_envs=None):
-        return await self.request("group_prepare", {"seeds": list(seeds), "episode_ids": episode_ids,
-                                                  "recording_directories": recording_directories, "active_envs": active_envs})
-
-    async def start_group(self):
-        return await self.request("group_start")
-
-    async def bind_env(self, env_index: int, episode_id: str, generation: int):
-        result = await self.request("env_bind", {"env_index": env_index, "episode_id": episode_id,
-                                                 "generation": generation})
-        self.env_index, self.episode_id, self.generation = env_index, episode_id, generation
-        return result
-
-    async def begin_handoff(self, inference_request_id: str, streams):
-        return await self.request("handoff_begin", {"inference_request_id": inference_request_id,
-                                                     "streams": list(streams)})
-
-    async def acknowledge_forwarded(self, inference_request_id: str):
-        return await self.request("handoff_forwarded", {"inference_request_id": inference_request_id})
-
-    async def fail_handoff(self, inference_request_id: str, reason: str):
-        return await self.request("handoff_fail", {"inference_request_id": inference_request_id, "reason": reason})
+        return await self.request("health", {"env_index": self.env_index})
 
     async def reset(self, *, seed: int | None = None, episode_id: str | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = {"env_index": self.env_index}
         if seed is not None:
             payload["seed"] = seed
         if episode_id is not None:
@@ -165,10 +136,6 @@ class AsyncSimClient:
             payload["sim_ts"] = sim_ts
         return await self.request("read_snapshot", payload)
 
-    async def submit_action_chunk(self, chunk: Any) -> dict[str, Any]:
-        packet = chunk.to_dict() if hasattr(chunk, "to_dict") else chunk
-        return await self.request("submit_action_chunk", {"chunk": packet})
-
     async def submit_command(
         self, command: CanonicalCommand | Mapping[str, Any], *, request_id: str | None = None
     ) -> dict[str, Any]:
@@ -178,6 +145,10 @@ class AsyncSimClient:
     async def get_metrics(self) -> dict[str, Any]:
         return await self.request("get_metrics")
 
+    async def submit_action_chunk(self, chunk, *, request_id=None):
+        raw = chunk.to_dict() if hasattr(chunk, "to_dict") else dict(chunk)
+        return await self.request("submit_action_chunk", {"chunk":raw}, request_id=request_id)
+
     async def get_result(self) -> dict[str, Any]:
         return await self.request("get_result")
 
@@ -185,7 +156,6 @@ class AsyncSimClient:
         connection = self._connection
         self._connection = None
         self.episode_id = None
-        self.env_index = self.generation = None
         if connection is not None:
             await connection.close()
 

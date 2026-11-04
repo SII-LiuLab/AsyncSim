@@ -11,9 +11,9 @@ from pathlib import Path
 import signal
 from typing import Any
 
-from async_runtime.action_chunk import CanonicalActionChunk
-from async_runtime.canonical_command import CanonicalCommand
 from async_runtime.packet import PacketValidationError
+from async_runtime.canonical_command import CanonicalCommand
+from async_runtime.action_chunk import CanonicalActionChunk
 from async_server.errors import UnstableLayoutError
 from async_server.protocol import ProtocolError, Request, Response
 from async_server.runtime import EpisodeMismatchError, SimulatorLoop, SimulatorLoopError
@@ -36,25 +36,11 @@ class AsyncSimServer:
 
     def disconnect(self, session_id: str) -> None:
         session = self.sessions.remove(session_id)
-        if session is None:
-            return
-        if getattr(self.simulator, "supports_env_routing", False):
-            try:
-                self.simulator.call("session_disconnect", owner_session=session.session_id,
-                                    expected_generation=session.generation)
-            except (SimulatorLoopError, TimeoutError):
-                pass
-            session.close()
-            return
-        if session.closed:
+        if session is None or session.closed:
             return
         if session.episode_id is not None:
             try:
-                self.simulator.call(
-                    "safe_hold", expected_episode=session.episode_id,
-                    **({"env_index": session.env_index, "expected_generation": session.generation,
-                        "owner_session": session.session_id} if session.env_index is not None else {}),
-                )
+                self.simulator.call("safe_hold", expected_episode=session.episode_id, session_id=session.session_id)
             except (EpisodeMismatchError, SimulatorLoopError, TimeoutError):
                 pass
         session.close()
@@ -106,72 +92,13 @@ class AsyncSimServer:
 
     def _dispatch(self, session: ClientSession, request: Request) -> dict[str, Any]:
         payload = request.payload
-        env_index = payload.get("env_index", 0)
-        scheduled = getattr(self.simulator, "supports_env_routing", False)
-        if (isinstance(env_index, bool) or not isinstance(env_index, int) or env_index < 0
-                or (not scheduled and env_index != 0)):
-            raise ProtocolError("AsyncSim supports only env_index=0")
-        if scheduled and session.env_index is not None:
-            if "env_index" in payload and env_index != session.env_index:
-                raise ProtocolError("request cannot address a peer environment")
-            env_index = session.env_index
-            if request.op not in {"env_bind", "health", "group_prepare", "group_start"}:
-                generation = payload.get("generation")
-                if (isinstance(generation, bool) or generation != session.generation
-                        or payload.get("episode_id") != session.episode_id):
-                    raise EpisodeMismatchError("request identity does not match bound environment generation")
-
-        def call(operation: str, **values: Any) -> Any:
-            routing = ({"env_index": env_index, "expected_generation": session.generation,
-                        "owner_session": session.session_id} if scheduled else {})
-            routing.update(values)
-            return self.simulator.call(operation, **routing)
-
-        group_ops = {"group_prepare", "group_start", "env_bind", "handoff_begin", "handoff_forwarded", "handoff_fail",
-                     "group_handoff_dispatch", "group_handoff_forwarded"}
-        if request.op in group_ops:
-            if not scheduled:
-                raise ProtocolError("operation requires multi_physics_scene capability")
-            if request.op == "group_prepare":
-                seeds = payload.get("seeds")
-                if not isinstance(seeds, (list, tuple)) or not seeds:
-                    raise ProtocolError("group_prepare requires a seed list")
-                seeds = [self._optional_seed(value) for value in seeds]
-                directories = payload.get("recording_directories")
-                if directories is not None:
-                    directories = [self._recording_directory(value) for value in directories]
-                return call("group_prepare", seeds=seeds, episode_ids=payload.get("episode_ids"),
-                            recording_directories=directories, active_envs=payload.get("active_envs"))
-            if request.op == "group_start":
-                return call("group_start")
-            if request.op in {"group_handoff_dispatch", "group_handoff_forwarded"}:
-                return call(request.op, members=payload.get("members"))
-            if request.op == "env_bind":
-                result = call("env_bind", expected_episode=self._string(payload.get("episode_id"), "episode_id"),
-                              expected_generation=payload.get("generation"))
-                session.bind_episode(result["episode_id"])
-                session.env_index, session.generation = env_index, result["generation"]
-                return result
-            values = {"inference_request_id": self._string(payload.get("inference_request_id"), "inference_request_id"),
-                      "expected_episode": session.require_episode()}
-            if request.op == "handoff_begin":
-                values["queue_timeout_s"] = payload.get("queue_timeout_s")
-            if request.op == "handoff_begin" and "streams" in payload:
-                streams = self._streams(payload.get("streams"))
-                for stream in streams:
-                    session.require_subscription(stream)
-                values["streams"] = streams
-            if request.op == "handoff_fail":
-                values["reason"] = self._string(payload.get("reason"), "reason")
-            return call(request.op, **values)
-
         if request.op == "health":
-            result = call("health")
+            result = self.simulator.call("health")
             result["session_id"] = session.session_id
             result["session_count"] = self.sessions.count()
             return result
         if request.op == "reset":
-            result = call(
+            result = self.simulator.call(
                 "reset",
                 seed=self._optional_seed(payload.get("seed")),
                 episode_id=self._optional_string(payload.get("episode_id"), "episode_id"),
@@ -179,10 +106,15 @@ class AsyncSimServer:
             )
             session.bind_episode(result["episode_id"])
             return result
+        if request.op == "attach":
+            episode_id = self._string(payload.get("episode_id"), "episode_id")
+            self.simulator.call("streams", expected_episode=episode_id)
+            session.bind_episode(episode_id)
+            return {"episode_id": episode_id}
         if request.op == "subscribe":
             episode_id = session.require_episode()
             streams = self._streams(payload.get("streams"))
-            available = set(call("streams", expected_episode=episode_id))
+            available = set(self.simulator.call("streams", expected_episode=episode_id))
             unknown = set(streams).difference(available)
             if unknown:
                 raise KeyError(f"unknown streams: {sorted(unknown)}")
@@ -190,7 +122,7 @@ class AsyncSimServer:
         if request.op == "poll":
             stream = self._string(payload.get("stream"), "stream")
             session.require_subscription(stream)
-            packets = call(
+            packets = self.simulator.call(
                 "poll",
                 expected_episode=session.require_episode(),
                 stream=stream,
@@ -201,7 +133,7 @@ class AsyncSimServer:
         if request.op == "get_latest":
             stream = self._string(payload.get("stream"), "stream")
             session.require_subscription(stream)
-            packet = call(
+            packet = self.simulator.call(
                 "get_latest",
                 expected_episode=session.require_episode(),
                 stream=stream,
@@ -213,11 +145,36 @@ class AsyncSimServer:
             streams = self._streams(payload.get("streams"))
             for stream in streams:
                 session.require_subscription(stream)
-            return call(
+            return self.simulator.call(
                 "read_snapshot",
                 expected_episode=episode_id,
                 streams=streams,
                 sim_ts=self._optional_timestamp(payload.get("sim_ts"), "sim_ts"),
+            )
+        if request.op == "policy_snapshot":
+            streams = self._streams(payload.get("streams"))
+            for stream in streams:
+                session.require_subscription(stream)
+            request_seq = self._optional_seq(payload.get("request_seq"))
+            if request_seq is None:
+                raise ProtocolError("policy snapshot requires request_seq")
+            return self.simulator.call(
+                "policy_snapshot", expected_episode=session.require_episode(), streams=streams,
+                mode=self._string(payload.get("mode"), "mode"), session_id=session.session_id,
+                request_seq=request_seq, lease_timeout_s=float(payload.get("timeout_s", 300)),
+            )
+        if request.op == "finish_inference":
+            episode_id = session.require_episode()
+            command = None if payload.get("command") is None else CanonicalCommand.from_dict(payload["command"])
+            chunk = None if payload.get("chunk") is None else CanonicalActionChunk.from_dict(payload["chunk"])
+            if chunk is not None and chunk.first.episode_id != episode_id:
+                raise EpisodeMismatchError("paused chunk belongs to another episode")
+            if command is not None and command.episode_id != episode_id:
+                raise EpisodeMismatchError("paused command belongs to another episode")
+            return self.simulator.call(
+                "finish_inference", expected_episode=episode_id, session_id=session.session_id,
+                token=self._string(payload.get("token"), "token"), command=command, chunk=chunk,
+                reason=self._string(payload.get("reason", "command_ready"), "reason"),
             )
         if request.op == "submit_command":
             episode_id = session.require_episode()
@@ -226,24 +183,22 @@ class AsyncSimServer:
                 raise EpisodeMismatchError(
                     f"command episode {command.episode_id!r} does not match session episode {episode_id!r}"
                 )
-            return call("submit_command", expected_episode=episode_id, command=command)
+            return self.simulator.call("submit_command", expected_episode=episode_id, command=command)
         if request.op == "submit_action_chunk":
             episode_id = session.require_episode()
             chunk = CanonicalActionChunk.from_dict(payload.get("chunk"))
             if chunk.first.episode_id != episode_id:
                 raise EpisodeMismatchError("chunk belongs to another episode")
-            return call("submit_action_chunk", expected_episode=episode_id, chunk=chunk)
+            return self.simulator.call("submit_action_chunk", expected_episode=episode_id, chunk=chunk)
         if request.op == "get_metrics":
-            return call("get_metrics", expected_episode=session.require_episode())
+            return self.simulator.call("get_metrics", expected_episode=session.require_episode())
         if request.op == "get_result":
-            return call("get_result", expected_episode=session.require_episode())
+            return self.simulator.call("get_result", expected_episode=session.require_episode())
         if request.op == "close":
             episode_id = session.episode_id
             result: dict[str, Any] = {"closed": True}
             if episode_id is not None:
-                result["episode"] = call(
-                    "safe_hold", expected_episode=episode_id,
-                )
+                result["episode"] = self.simulator.call("safe_hold", expected_episode=episode_id, session_id=session.session_id)
             session.close()
             return result
         raise ProtocolError(f"unsupported operation {request.op!r}")

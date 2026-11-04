@@ -15,13 +15,12 @@ class RoboDojoVideoRecorder:
 
     CAMERAS = frozenset({"cam_head", "cam_left_wrist", "cam_right_wrist"})
 
-    def __init__(self, fps: float, *, writer_factory: Any = None, env_index: int = 0) -> None:
+    def __init__(self, fps: float, *, writer_factory: Any = None) -> None:
         self.fps = fps
         self._writer_factory = writer_factory
         self._directory: Path | None = None
         self._writers: dict[str, Any] = {}
         self._finished_paths: list[str] = []
-        self.env_index = env_index
 
     def start(self, directory: str | None) -> None:
         self.abort()
@@ -38,7 +37,7 @@ class RoboDojoVideoRecorder:
             from utils.save_file import VideoStreamWriter
 
             self._writer_factory = VideoStreamWriter
-        for camera, data in observations[self.env_index].get("vision", {}).items():
+        for camera, data in observations[0].get("vision", {}).items():
             color = data.get("color")
             if color is None:
                 continue

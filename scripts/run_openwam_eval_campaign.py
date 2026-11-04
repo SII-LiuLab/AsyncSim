@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 
 import yaml
 
-from run_pi05_async_eval import Evaluation, digest, event, port_open, step_limit, stop, write_json
+from run_pi05_parallel_eval import Evaluation, digest, event, port_open, step_limit, stop, write_json
 from eval_layout_progress import campaign_outcome
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,11 +32,9 @@ def validate_gpu_placement(mode: str, gpus: int, num_envs: int, policy_gpus) -> 
         raise ValueError('Invalid GPU or environment count')
     if mode not in {'async_serial', 'native_sync'}:
         raise ValueError('Unsupported evaluation mode')
-    if mode == 'async_serial' and num_envs != 1:
-        raise ValueError('Async evaluation supports only one environment')
     if mode == 'async_serial' and gpus == 1 and num_envs == 1 and list(policy_gpus) == [0]:
         return
-    services = 1
+    services = num_envs if mode == 'async_serial' else 1
     if (gpus < 2 or len(policy_gpus) != services or 0 in policy_gpus
             or len(set(policy_gpus)) != services or {0, *policy_gpus} != set(range(gpus))):
         raise ValueError('Use dedicated policy GPUs, or one colocated GPU for a single async environment')
@@ -92,8 +91,6 @@ class OpenWAMEvaluation(Evaluation):
         self.binding['checkpoint_manifest_sha256'] = digest(ROOT / 'deployment/checkpoint-manifest.json')
 
     def configurations(self, task: str, output: Path) -> tuple[Path, list[Path]]:
-        if self.args.num_envs != 1:
-            raise ValueError('Async evaluation supports only one environment')
         template = ROOT / 'manimux/manimux/configs/experiments/asyncsim/robodojo_openwam_insert_key.yaml'
         cfg = yaml.safe_load(template.read_text())
         cfg['robot']['config'] = str((template.parent / cfg['robot']['config']).resolve())
@@ -170,7 +167,8 @@ class OpenWAMEvaluation(Evaluation):
             event('model_ready', task=task, env_index=index, gpu=self.policy_gpus[index])
             return report
 
-        metadata = [start_one(0)]
+        with ThreadPoolExecutor(max_workers=self.args.num_envs) as pool:
+            metadata = list(pool.map(start_one, range(self.args.num_envs)))
         if len({row['backend']['server_instance_id'] for row in metadata}) != self.args.num_envs:
             raise RuntimeError('OpenWAM model services are not independent')
         write_json(self.output / task / f'warmup-{stamp}.json', metadata)
@@ -192,7 +190,7 @@ def main() -> int:
         validate_gpu_placement(args.mode, args.gpus, args.num_envs, args.policy_gpus)
     except ValueError as error:
         parser.error(str(error))
-    services = 1
+    services = args.num_envs if args.mode == 'async_serial' else 1
     args.output.mkdir(parents=True, exist_ok=True)
     if not Path('/inspire/dataset/robodojo/v1/data').is_dir():
         raise RuntimeError('RoboDojo v1 dataset mount missing')

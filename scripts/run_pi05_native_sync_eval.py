@@ -17,19 +17,10 @@ import time
 
 import yaml
 
-from run_pi05_async_eval import digest, port_open, stop, write_json
+from run_pi05_parallel_eval import digest, port_open, stop, write_json
 from eval_layout_progress import save_skips, skipped_record, task_outcome
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-class PhysicsProcessError(RuntimeError):
-    """The native simulator needs a fresh allocation, not another in-process reset."""
-
-
-FATAL_PHYSICS = re.compile(
-    r'PhysX Internal CUDA error|cudaErrorIllegalAddress|CUDA error 700|'
-    r'PhysX ABORT error|fail to launch kernel', re.IGNORECASE)
 
 
 def progress(log: Path) -> dict:
@@ -40,51 +31,15 @@ def progress(log: Path) -> dict:
         stream.seek(max(0, size - 65536))
         tail = stream.read().decode(errors='replace')
     steps = re.findall(r'env\d+ step:\s*(?:\x1b\[[0-9;]*m)?(\d+)\s*/\s*(\d+)', tail)
-    fatal = FATAL_PHYSICS.search(tail)
     return {'bytes': size, 'control_step': int(steps[-1][0]) if steps else None,
-        'step_limit': int(steps[-1][1]) if steps else None,
-        'fatal_physics': fatal.group(0) if fatal else None,
-        'invalid_transform': 'Invalid PhysX transform detected' in tail}
+        'step_limit': int(steps[-1][1]) if steps else None}
 
 
-class ProgressWatchdog:
-    def __init__(self, started: float):
-        self.started = started
-        self.last_progress = started
-        self.last_step = None
-        self.saw_step = False
-        self.invalid_since = None
-
-    def observe(self, current: dict, now: float) -> None:
-        if current.get('fatal_physics'):
-            raise PhysicsProcessError('Fatal simulator error: ' + current['fatal_physics'])
-        step = current.get('control_step')
-        advanced = step is not None and step != self.last_step
-        if advanced:
-            self.last_progress = now
-            self.last_step = step
-            self.saw_step = True
-            self.invalid_since = None
-        if current.get('invalid_transform') and not advanced:
-            if self.invalid_since is None:
-                self.invalid_since = now
-            elif now - self.invalid_since >= 120:
-                raise PhysicsProcessError('Persistent invalid PhysX transforms without evaluation progress')
-        else:
-            self.invalid_since = None
-        if self.saw_step and now - self.last_progress > 600:
-            raise TimeoutError('Native evaluation steps stopped advancing despite simulator log output')
-        if not self.saw_step and now - self.started > 1800:
-            raise TimeoutError('Native simulator never reached an evaluation step')
-
-
-def native_batches(task: dict, robodojo: Path, *, isolate=False) -> list[list[dict]]:
+def native_batches(task: dict, robodojo: Path) -> list[list[dict]]:
     config = yaml.safe_load((robodojo / 'task/RoboDojo/config/_task.yml').read_text())
     limit = int(config['tasks'].get(task['name'], {}).get('eval_nums', config['common']['eval_nums']))
     if limit <= 0:
         raise ValueError('Invalid native evaluation limit')
-    if isolate:
-        limit = 1
     groups = defaultdict(list)
     for episode in task['episodes']:
         groups[episode['eval_seed']].append(episode)
@@ -162,9 +117,8 @@ def server_command(args, view: Path, task: str) -> list[str]:
 def client_command(args, view: Path, task: str, seed: int) -> list[str]:
     policy = getattr(args, 'policy', 'Pi_05')
     tag = 'own240000-native-sync' if policy == 'OpenWAM' else 'own59999-native-sync'
-    num_envs = 1 if task in getattr(args, 'isolate_tasks', ()) else args.num_envs
     return [str(args.sim_python), '-u', str(view / 'src/eval_client/main.py'),
-        '--task_name', task, '--env_cfg_type', 'arx_x5', '--num_envs', str(num_envs),
+        '--task_name', task, '--env_cfg_type', 'arx_x5', '--num_envs', str(args.num_envs),
         '--device_id', '0', '--policy_name', policy, '--host', '127.0.0.1', '--port', str(args.port),
         '--protocol', 'ws', '--seed', str(seed), '--additional_info', tag,
         '--headless', '--enable_cameras', '--kit_args',
@@ -284,16 +238,7 @@ def main() -> int:
     parser.add_argument('--port', type=int, default=21666)
     parser.add_argument('--policy', choices=('Pi_05', 'OpenWAM'), default='Pi_05')
     parser.add_argument('--tasks', nargs='+')
-    parser.add_argument('--isolate-tasks', nargs='*')
     args = parser.parse_args()
-    if args.isolate_tasks is None:
-        try:
-            args.isolate_tasks = json.loads(os.environ.get('ROBODOJO_NATIVE_ISOLATE_TASKS', '[]'))
-        except json.JSONDecodeError:
-            parser.error('ROBODOJO_NATIVE_ISOLATE_TASKS must be a JSON list of task names')
-    if not isinstance(args.isolate_tasks, list) or any(
-            not isinstance(name, str) or not name for name in args.isolate_tasks):
-        parser.error('isolate-tasks must contain task names')
     if not 1 <= args.num_envs <= 8:
         parser.error('num-envs must be 1..8')
     if args.policy == 'Pi_05' and not (args.checkpoint / 'params').is_dir():
@@ -301,13 +246,7 @@ def main() -> int:
     if args.policy == 'OpenWAM' and not (args.checkpoint / 'checkpoint_step_240000.safetensors').is_file():
         raise FileNotFoundError(args.checkpoint / 'checkpoint_step_240000.safetensors')
     plan = json.loads(args.plan.read_text())
-    if set(args.isolate_tasks) - {task['name'] for task in plan['tasks']}:
-        parser.error('Every isolated task must exist in the frozen plan')
     binding = binding_for(args.plan, args.checkpoint, args.num_envs)
-    write_json(args.output / 'native-execution.json', {
-        'requested_num_envs': args.num_envs, 'isolated_tasks': args.isolate_tasks,
-        'isolated_num_envs': 1, 'isolated_layouts_per_process': 1,
-        'native_entry_unchanged': True})
     processes = []
 
     def cleanup(*_):
@@ -338,13 +277,11 @@ def main() -> int:
                     pending.append(episode)
             while pending and not task_outcome(task, completed_ids, skipped_ids)['passed']:
                 need = task_outcome(task, completed_ids, skipped_ids)['target'] - len(completed_ids)
-                batch = native_batches({'name': name, 'episodes': pending}, ROOT / 'RoboDojo',
-                    isolate=name in args.isolate_tasks)[0][:need]
+                batch = native_batches({'name': name, 'episodes': pending}, ROOT / 'RoboDojo')[0][:need]
                 selected_trials = {e['trial'] for e in batch}
                 pending = [e for e in pending if e['trial'] not in selected_trials]
                 remaining = batch
                 for retry in range(3):
-                    fatal_physics = None
                     attempt = output / 'attempts' / str(time.time_ns())
                     view = attempt / 'RoboDojo'
                     mapping = layout_view(ROOT / 'RoboDojo', view, name, remaining)
@@ -352,8 +289,7 @@ def main() -> int:
                     env['CUDA_VISIBLE_DEVICES'] = str(args.policy_gpu)
                     env['ROBODOJO_RUN_ID'] = f'own-sync-{attempt.name}'
                     commands = {'model': server_command(args, view, name),
-                                'sim': client_command(args, view, name, remaining[0]['eval_seed']),
-                                'isolate_layout': name in args.isolate_tasks}
+                                'sim': client_command(args, view, name, remaining[0]['eval_seed'])}
                     seed = remaining[0]['eval_seed']
                     count = len([p for p in (view / 'Assets/Eval_Layout/RoboDojo/arx_x5' / str(seed)).glob(name + '_*.json')
                                  if re.fullmatch(re.escape(name) + r'_\d+\.json', p.name)])
@@ -388,25 +324,30 @@ def main() -> int:
                             sim = subprocess.Popen(commands['sim'], cwd=view, env=sim_env,
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                         processes.append(sim)
-                        watchdog = ProgressWatchdog(time.monotonic())
+                        last_signature = None
+                        last_change = time.monotonic()
+                        saw_step = False
                         while sim.poll() is None:
                             current = progress(attempt / 'sim.log')
+                            signature = (current['bytes'], current['control_step'])
+                            if signature != last_signature:
+                                last_signature = signature
+                                last_change = time.monotonic()
+                            saw_step = saw_step or current['control_step'] is not None
                             print(json.dumps({'event': 'native_progress', 'task': name,
                                 'elapsed_s': time.monotonic() - start, **current}), flush=True)
-                            watchdog.observe(current, time.monotonic())
                             if model.poll() is not None:
                                 raise RuntimeError('Native policy exited during simulation')
+                            if time.monotonic() - last_change > (600 if saw_step else 1800):
+                                raise TimeoutError('Native simulation stopped making progress')
                             try:
                                 sim.wait(timeout=30)
                             except subprocess.TimeoutExpired:
                                 pass
                         write_json(attempt / 'exit.json', {'returncode': sim.returncode,
                             'wall_s': time.monotonic() - start, 'retry': retry})
-                        fatal_physics = progress(attempt / 'sim.log').get('fatal_physics')
                     except Exception as error:
                         write_json(attempt / 'failure.json', {'error': repr(error), 'retry': retry})
-                        if isinstance(error, PhysicsProcessError):
-                            fatal_physics = str(error)
                     finally:
                         cleanup()
                         processes.clear()
@@ -418,12 +359,6 @@ def main() -> int:
                     print(json.dumps({'event': 'native_batch_complete', 'task': name,
                         'saved': len(saved), 'skipped_unstable': len(skipped),
                         'pending': len(remaining), 'wall_s': time.monotonic() - start}), flush=True)
-                    if fatal_physics:
-                        write_json(args.output / 'physics-failure.json', {
-                            'task': name, 'attempt': str(attempt), 'error': fatal_physics,
-                            'pending_episodes': remaining, 'requires_fresh_allocation': True,
-                            'excluded_from_scores': True})
-                        return 1
                     if not remaining:
                         break
                 if remaining:
