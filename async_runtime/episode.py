@@ -39,6 +39,21 @@ CloseHandler = Callable[[], None]
 CommandHandler = Callable[[CanonicalCommand], None]
 
 
+def _snapshot_payload(payload: Any) -> Any:
+    """Copy mutable array/bytearray leaves so producer buffer reuse cannot mutate packets."""
+    if hasattr(payload, "__array_interface__") and callable(getattr(payload, "copy", None)):
+        return payload.copy()
+    if isinstance(payload, bytearray):
+        return bytearray(payload)
+    if isinstance(payload, dict):
+        return {key: _snapshot_payload(value) for key, value in payload.items()}
+    if isinstance(payload, list):
+        return [_snapshot_payload(value) for value in payload]
+    if isinstance(payload, tuple):
+        return tuple(_snapshot_payload(value) for value in payload)
+    return payload
+
+
 class AsyncEpisodeRuntime:
     """在不导入仿真器代码的情况下驱动带时间戳的数据流和命令。
 
@@ -52,6 +67,9 @@ class AsyncEpisodeRuntime:
         clock: SimClock | None = None,
         physics_dt: float = 0.004,
         command_delay_s: float = 0.0,
+        *,
+        stamp_sim_ts: bool = False,
+        bootstrap_at_reset: bool = False,
     ):
         if not math.isfinite(physics_dt) or physics_dt <= 0.0:
             raise ValueError("physics_dt must be greater than zero")
@@ -60,7 +78,10 @@ class AsyncEpisodeRuntime:
         if not math.isfinite(command_delay_s) or command_delay_s < 0.0:
             raise ValueError("command_delay_s must be finite and non-negative")
         self.command_delay_s = float(command_delay_s)
-        self.stream_scheduler = StreamScheduler()
+        self.stream_scheduler = StreamScheduler(
+            stamp_sim_ts=stamp_sim_ts,
+            bootstrap_at_reset=bootstrap_at_reset,
+        )
         self.command_buffer = CommandBuffer()
         self.action_chunks = ActionChunkBuffer()
         self._chunk_mode = False
@@ -76,6 +97,7 @@ class AsyncEpisodeRuntime:
         self._pending_stream_packets: dict[str, list[StreamPacket]] = {}
         self._latency_models: dict[str, LatencyModel] = {}
         self._producers: dict[str, SensorProducer] = {}
+        self._copy_buffers: dict[str, bool] = {}
         self._physics_handler: PhysicsHandler | None = None
         self._result_provider: ResultProvider | None = None
         self._reset_handlers: list[ResetHandler] = []
@@ -165,9 +187,11 @@ class AsyncEpisodeRuntime:
         rate_hz: float,
         producer: SensorProducer,
         *,
+        start_ts: float = 0.0,
         capacity: int = 1,
         overflow: str = "drop_old",
         latency: LatencyModel | None = None,
+        copy_buffers: bool = True,
     ) -> None:
         if self.state not in (EpisodeState.CREATED, EpisodeState.READY, EpisodeState.FINISHED):
             raise RuntimeError("streams can only be registered outside a running episode")
@@ -175,12 +199,15 @@ class AsyncEpisodeRuntime:
             raise ValueError(f"stream {stream!r} is already registered")
         if not callable(producer):
             raise TypeError("producer must be callable")
+        if not isinstance(copy_buffers, bool):
+            raise TypeError("copy_buffers must be a boolean")
         self._buffers[stream] = StreamBuffer(stream, capacity=capacity, overflow=overflow)
         self._pending_stream_packets[stream] = []
         self._latency_models[stream] = latency or LatencyModel()
         self._producers[stream] = producer
+        self._copy_buffers[stream] = copy_buffers
         self._seq_by_stream[stream] = 0
-        self.stream_scheduler.register(stream, rate_hz)
+        self.stream_scheduler.register(stream, rate_hz, start_ts=start_ts)
 
     def set_physics_handler(self, handler: PhysicsHandler | None = None) -> None:
         """注册每个运行时 tick 唯一调用的仿真推进函数。"""
@@ -389,14 +416,29 @@ class AsyncEpisodeRuntime:
         return {**self.action_chunks.status(), "enabled":self._chunk_action_dt_s is not None,
                 "feedback":{} if self._command_progress is None else self._command_progress()}
 
-    def read_snapshot(self, streams: tuple[str, ...], sim_ts: float | None = None) -> dict[str, Any]:
+    def read_snapshot(
+        self,
+        streams: tuple[str, ...],
+        sim_ts: float | None = None,
+        *,
+        anchor_stream: str | None = None,
+    ) -> dict[str, Any]:
         self._require_episode()
         now = self._read_ts(sim_ts)
         clock_sim_ts = self.clock.now()
         sample_ns = self.clock.wall_now_ns()
+        anchor_packet: StreamPacket | None = None
+        effective_ts = now
+        if anchor_stream is not None:
+            anchor_packet = self._get_buffer(anchor_stream).latest_before(now)
+            if anchor_packet is not None:
+                effective_ts = min(now, anchor_packet.capture_ts)
         packets: dict[str, dict[str, Any]] = {}
         for stream in streams:
-            packet = self._get_buffer(stream).latest_before(now)
+            if anchor_stream is not None and stream == anchor_stream:
+                packet = anchor_packet
+            else:
+                packet = self._get_buffer(stream).latest_before(effective_ts)
             self.metrics_recorder.record_stream_read(stream, packet, now)
             packets[stream] = {
                 "status": "missing" if packet is None else "available",
@@ -509,6 +551,8 @@ class AsyncEpisodeRuntime:
             self.metrics_recorder.record_stream_dropped(stream)
             return None
         payload = self._producers[stream](stream, capture_ts)
+        if self._copy_buffers.get(stream, True):
+            payload = _snapshot_payload(payload)
         packet = StreamPacket(
             episode_id=self.episode_id,
             stream=stream,

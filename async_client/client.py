@@ -130,10 +130,18 @@ class AsyncSimClient:
         packet = result["packet"]
         return None if packet is None else dict(packet)
 
-    async def read_snapshot(self, streams: Sequence[str], *, sim_ts: float | None = None) -> dict[str, Any]:
+    async def read_snapshot(
+        self,
+        streams: Sequence[str],
+        *,
+        sim_ts: float | None = None,
+        anchor_stream: str | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {"streams": list(streams)}
         if sim_ts is not None:
             payload["sim_ts"] = sim_ts
+        if anchor_stream is not None:
+            payload["anchor_stream"] = anchor_stream
         return await self.request("read_snapshot", payload)
 
     async def submit_command(
