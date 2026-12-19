@@ -317,7 +317,11 @@ class SimulatorLoop:
             packet = self.runtime.get_latest(payload["stream"], sim_ts=payload.get("sim_ts"))
             return None if packet is None else packet.to_dict()
         if operation == "read_snapshot":
-            return self.runtime.read_snapshot(payload["streams"], sim_ts=payload.get("sim_ts"))
+            return self.runtime.read_snapshot(
+                payload["streams"],
+                sim_ts=payload.get("sim_ts"),
+                anchor_stream=payload.get("anchor_stream"),
+            )
         if operation == "policy_snapshot":
             if self.pause_when_idle and payload.get("mode") not in {"stream_paused", "fresh_paused"}:
                 raise ValueError("idle-paused server requires a paused observation mode")
