@@ -152,6 +152,9 @@ class AsyncSimServer:
             streams = self._streams(payload.get("streams"))
             for stream in streams:
                 session.require_subscription(stream)
+            anchor_stream = self._optional_string(payload.get("anchor_stream"), "anchor_stream")
+            if anchor_stream is not None:
+                session.require_subscription(anchor_stream)
             known = payload.get("known_payloads", {})
             if not isinstance(known, dict) or any(
                 stream not in streams or type(seq) is not int or seq < 0
@@ -163,6 +166,7 @@ class AsyncSimServer:
                 expected_episode=episode_id,
                 streams=streams,
                 sim_ts=self._optional_timestamp(payload.get("sim_ts"), "sim_ts"),
+                anchor_stream=anchor_stream,
             )
             for stream, entry in result["packets"].items():
                 packet = entry["packet"]

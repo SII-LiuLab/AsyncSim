@@ -266,7 +266,11 @@ class SimulatorLoop:
             packet = runtime.get_latest(payload["stream"], sim_ts=payload.get("sim_ts"))
             return None if packet is None else packet.to_dict()
         if operation == "read_snapshot":
-            return runtime.read_snapshot(payload["streams"], sim_ts=payload.get("sim_ts"))
+            return runtime.read_snapshot(
+                payload["streams"],
+                sim_ts=payload.get("sim_ts"),
+                anchor_stream=payload.get("anchor_stream"),
+            )
         if operation == "submit_command":
             command = payload["command"]
             if not isinstance(command, CanonicalCommand):
