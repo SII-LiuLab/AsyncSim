@@ -48,26 +48,39 @@ def summarize_runs(
         seen_run_ids.add(run_id)
         records.append((manifest, result))
 
-    grouped: dict[tuple[str, str, str, str], list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = defaultdict(list)
+    grouped: dict[
+        tuple[str, str, str, str, str, str],
+        list[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    ] = defaultdict(list)
     for manifest, result in records:
-        key = tuple(str(manifest.get(name, "")) for name in ("task", "policy", "checkpoint", "condition"))
-        if not all(key):
+        base_key = tuple(str(manifest.get(name, "")) for name in ("task", "policy", "checkpoint", "condition"))
+        if not all(base_key):
             raise ValueError(f"manifest for run {manifest.get('run_id')!r} lacks grouping fields")
+        profile_name = str(manifest.get("profile_name", ""))
+        profile_digest = str(manifest.get("profile_sha256", ""))
+        key = (*base_key, profile_name, profile_digest)
         grouped[key].append((manifest, result))
 
-    baseline_scores = {}
-    for (task, policy, checkpoint, condition), values in grouped.items():
+    baseline_scores: dict[tuple[str, str, str], dict[int, float]] = {}
+    for (task, policy, checkpoint, condition, profile_name, profile_digest), values in grouped.items():
         seeds = [_integer(manifest.get("seed"), "seed") for manifest, _ in values]
         if len(set(seeds)) != len(seeds):
-            raise ValueError(f"duplicate seed in group {(task, policy, checkpoint, condition)!r}")
+            raise ValueError(
+                f"duplicate seed in group {(task, policy, checkpoint, condition, profile_name, profile_digest)!r}"
+            )
         if condition == baseline_condition:
-            baseline_scores[(task, policy, checkpoint)] = {
-                seed: _number(result.get("score"), "score") for seed, (_, result) in zip(seeds, values, strict=True)
-            }
+            baseline_key = (task, policy, checkpoint)
+            target = baseline_scores.setdefault(baseline_key, {})
+            for seed, (_, result) in zip(seeds, values, strict=True):
+                if seed in target:
+                    raise ValueError(
+                        f"duplicate baseline seed {seed} in group {(task, policy, checkpoint, condition)!r}"
+                    )
+                target[seed] = _number(result.get("score"), "score")
 
     groups = []
     for key in sorted(grouped):
-        task, policy, checkpoint, condition = key
+        task, policy, checkpoint, condition, profile_name, profile_digest = key
         values = grouped[key]
         scores = _numbers(values, "score")
         success_rates = _numbers(values, "success_rate")
@@ -91,6 +104,8 @@ def summarize_runs(
                 "policy": policy,
                 "checkpoint": checkpoint,
                 "condition": condition,
+                "profile_name": profile_name,
+                "profile_sha256": profile_digest,
                 "run_count": len(values),
                 "episode_count": sum(episode_counts),
                 "seeds": sorted(_integer(manifest.get("seed"), "seed") for manifest, _ in values),
