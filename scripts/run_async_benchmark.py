@@ -106,9 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         written = asyncio.run(_run(args))
     except Exception as exc:
-        from manimux.embodiments.asyncsim.client import AsyncSimRemoteError
-
-        if isinstance(exc, AsyncSimRemoteError) and exc.code == "unstable_layout":
+        if type(exc).__name__ == "AsyncSimRemoteError" and getattr(exc, "code", None) == "unstable_layout":
             print(f"ERROR: {exc}", file=sys.stderr)
             return 42
         raise
